@@ -1,0 +1,401 @@
+// Keep the last known state of each object that the server sent to the client.
+using System;
+using System.Collections.Generic;
+
+namespace ArenaPrototype.MapCompatibility.Tribes.Wire
+{
+    public sealed class TribesGhost
+    {
+        public int Index, Tag, Updates;
+        public string Class;
+        public int Team = -1, DataGroup = -1, DataBlock = -1;
+        public int ControlClient = -1;
+        public bool HasPosition;
+        public float X, Y, Z;
+        public float RotX, RotY, RotZ;
+        public string Name;
+
+        public TribesSkyData Sky;
+        public TribesPlanetData Planet;
+
+        public readonly TribesThread[] Threads = new TribesThread[3];
+        public int DamageState;
+        public float DamageLevel;
+        public int PoseVersion;
+
+        public TribesPlayerState Player;
+        public TribesProjectileState Projectile;
+
+        public void SetPosition(float x, float y, float z) { X = x; Y = y; Z = z; HasPosition = true; }
+        public void SetRotation(float x, float y, float z) { RotX = x; RotY = y; RotZ = z; }
+    }
+
+    public sealed class TribesCommandTarget
+    {
+        public int X, Y, Team, Kind, Extra, DataGroup, DataBlock;
+
+        public (float X, float Y) Position(float areaX, float areaY, float width, float height) =>
+            (areaX + width * (.5f + (X - 1022.5f) / 1024f), areaY + height * (.5f + (Y - 1022.5f) / 1024f));
+    }
+
+    public sealed class TribesProjectileState
+    {
+        public float VX, VY, VZ;
+        public int ElapsedMs;
+        public bool Exploded, ExplodedHere, HasExplodePosition;
+        public float EX, EY, EZ, NX, NY = 0, NZ = 1;
+        public int ExplodeMs = -1;
+        public bool HasEnd, Hit;
+        public float EndX, EndY, EndZ;
+        public int Shooter = -1, Target = -1;
+        public float OX, OY, OZ;
+        public int Version;
+    }
+
+    public struct TribesThread
+    {
+        public bool Active;
+        public int Sequence, State;
+        public bool Forward, AtEnd;
+        public override string ToString() => Active ? $"seq{Sequence}/st{State}{(Forward ? "/fwd" : "")}{(AtEnd ? "/end" : "")}" : "-";
+    }
+
+    public sealed class TribesPlayerState
+    {
+        public float Pitch;
+        public float Speed, VX, VY, VZ;
+        public float EnergyFraction;
+        public float Damage;
+        public float RechargeRate;
+        public bool Contact, Crouching, Pda, Dead, BlownUp;
+        public bool Jetting;
+        public int DeathAnimation = -1, Animation = -1;
+        public int AnimationVersion;
+        public readonly TribesItemImage[] Images = new TribesItemImage[8];
+        public int Version, ImageVersion;
+
+        public TribesPlayerState()
+        {
+            for (int i = 0; i < Images.Length; i++) Images[i] = new TribesItemImage { Type = -1, Team = -1 };
+        }
+    }
+
+    public struct TribesItemImage
+    {
+        public int Type, Team, FireCount;
+        public bool Trigger, Ammo, Firing;
+        public override string ToString() => Type < 0 ? "-" : $"item{Type}{(Team >= 0 ? "/t" + Team : "")}{(Trigger ? "/trig" : "")}{(Ammo ? "/ammo" : "")}/f{FireCount}{(Firing ? "/firing" : "")}";
+    }
+
+    public sealed class TribesItemData
+    {
+        public string Description, Kind;
+        public int Image = -1;
+    }
+
+    public sealed class TribesPlayerInfo
+    {
+        public string Name, Skin, Voice, ScoreText = "";
+        public int Team = -1, Score, PingMs;
+        public float PacketLoss;
+    }
+
+    public sealed class TribesTeamInfo
+    {
+        public string Name, Skin, ScoreText = "";
+        public int Energy, Score;
+    }
+
+    public struct TribesSound
+    {
+        public string Kind;
+        public int Block;
+        public string Name;
+        public int Ghost, Channel, Player;
+        public float DX, DY, DZ, DistanceFraction;
+    }
+
+    public sealed class TribesSkyData
+    {
+        public string Dml;
+        public float[] SkyColor = new float[3], HazeColor = new float[3];
+        public float Feature, Size;
+        public readonly int[] Textures = new int[16];
+    }
+
+    public sealed class TribesPlanetData
+    {
+        public string File;
+        public float Azimuth, Incidence, Size, Distance;
+        public bool Shadows, Flare;
+        public float[] Intensity = new float[3], Ambient = new float[3];
+    }
+
+    public sealed class TribesArmorData
+    {
+        public string Shape;
+        public float MaxEnergy, MinDamageSpeed, JetEnergyDrain, MaxForwardSpeed, MaxBackwardSpeed, MaxSideSpeed,
+            JetSideForceFactor, GroundForce, GroundTraction, MaxJetForwardVelocity, JumpSurfaceMinDot,
+            JumpImpulse, Mass, Drag, JetForce, BoxWidth, BoxDepth, BoxNormalHeight, BoxCrouchHeight;
+        public bool CanCrouch;
+
+        public static float Recover(float unit, int bits, float scale = 1f)
+        {
+            double max = (1L << bits) - 1, u = Math.Round(unit * max);
+            double lo = u / max * scale, hi = (u + 1) / max * scale;
+            for (int places = 0; places <= 6; places++)
+            {
+                double step = Math.Pow(10, -places), candidate = Math.Ceiling(lo / step - 1e-9) * step;
+                if (candidate <= hi + 1e-9) return (float)candidate;
+            }
+            return (float)lo;
+        }
+    }
+
+    public sealed class TribesPlayerControl
+    {
+        public float Yaw, Pitch, Energy, Traction;
+        public bool HasPosition, Contact, Jetting, Crouching;
+        public float X, Y, Z, VX, VY, VZ;
+        public int JumpAge;
+    }
+
+    public sealed class TribesObserverControl
+    {
+        public int Mode = -1, OrbitGhost = -1, Version;
+        public float X, Y, Z, RotX, RotY, RotZ, MinDistance, MaxDistance, Distance;
+        public bool HasPosition;
+    }
+
+    public sealed partial class TribesClientStream
+    {
+        public const int MaxGhosts = 1024;
+
+        public readonly TribesGhost[] Ghosts = new TribesGhost[MaxGhosts];
+        public readonly int[] GroupCounts = new int[64];
+        public readonly Dictionary<string, int> EventCounts = new Dictionary<string, int>();
+        public readonly Dictionary<string, int> GhostCounts = new Dictionary<string, int>();
+        public event Action<string[]> RemoteCallReceived;
+        public event Action<string> MessageReceived;
+        public readonly Dictionary<int, TribesPlayerInfo> Players = new Dictionary<int, TribesPlayerInfo>();
+        public readonly Dictionary<int, TribesTeamInfo> Teams = new Dictionary<int, TribesTeamInfo>();
+        public string ClientScoreHeading = "";
+        public int RosterVersion;
+        public event Action<TribesSound> SoundReceived;
+
+        public readonly int[] Inventory = new int[256];
+        public int InventoryVersion;
+        public readonly uint[] Shopping = new uint[16], Buying = new uint[16];
+        public int ShopVersion;
+        public bool Shops(int type) => type is >= 0 and < 512 && (Shopping[type >> 5] & (1u << (type & 31))) != 0;
+        public bool MayBuy(int type) => type is >= 0 and < 512 && (Buying[type >> 5] & (1u << (type & 31))) != 0;
+
+        public int GuiMode, ControlGhost = -1, LastMoveAck = -1;
+        public float DamageFlash;
+        public bool ScoresVisible;
+        public readonly TribesCommandTarget[] CommandTargets = new TribesCommandTarget[256];
+        public int CommandTargetsVersion;
+        public TribesPlayerControl PlayerControl;
+        public TribesObserverControl ObserverControl;
+        public readonly Dictionary<int, TribesArmorData> Armors = new Dictionary<int, TribesArmorData>();
+        public int Packets, DataBlocks;
+        public bool DataBlocksFinished, GhostAlwaysDone;
+        public readonly SortedDictionary<uint, string> Objectives = new SortedDictionary<uint, string>();
+        public int ObjectivesVersion;
+        public int MissionResets;
+        public int UpdateDelay = 100, PacketSize = 200, MaxUpdateDelay = -1, MaxPacketSize = -1;
+
+        delegate void EventReader(TribesBitReader r);
+        delegate void GhostReader(Fields f, TribesGhost g);
+        readonly Dictionary<int, (string Name, EventReader Read)> events = new Dictionary<int, (string, EventReader)>();
+        readonly Dictionary<int, (string Name, GhostReader Read)> ghostClasses = new Dictionary<int, (string, GhostReader)>();
+        readonly Dictionary<int, Action<Fields>> controlReaders = new Dictionary<int, Action<Fields>>();
+
+        public readonly bool WideDataBlockHeader;
+
+        public TribesClientStream(bool wideDataBlockHeader = false)
+        {
+            WideDataBlockHeader = wideDataBlockHeader;
+            RegisterEvents();
+            RegisterGhosts();
+        }
+
+        public static bool IsBareFileName(string name)
+        {
+            if (string.IsNullOrEmpty(name) || name.Length > 255 || name.Contains("..") || name.Trim() != name) return false;
+            foreach (char c in name)
+                if (c < 32 || c > 126 || "\\/:*?\"<>|".IndexOf(c) >= 0) return false;
+            return true;
+        }
+
+        public int LiveGhosts
+        {
+            get { int n = 0; foreach (var g in Ghosts) if (g != null) n++; return n; }
+        }
+
+        static void Count(Dictionary<string, int> counts, string key)
+        {
+            counts.TryGetValue(key, out int n);
+            counts[key] = n + 1;
+        }
+
+        public void ReadPacket(byte[] data, int offset = 0, int length = -1)
+        {
+            var r = new TribesBitReader(data, offset, length);
+            ReadPacketEvents(r, false);
+            if (r.Flag()) ReadControl(r);
+            if (r.Flag()) ReadGhosts(r);
+            if (r.Remaining >= 8) throw new TribesDecodeException($"{r.Remaining} bits left after the last stream client", r.Position);
+            Packets++;
+        }
+
+        // Read independent messages at the start of this packet. Stop at the first event that needs world state.
+        public void ReadMessagePrefix(byte[] data) => ReadPacketEvents(new TribesBitReader(data), true);
+
+        void ReadPacketEvents(TribesBitReader r, bool messagesOnly)
+        {
+            if (r.Flag()) { UpdateDelay = r.Int(10); PacketSize = r.Int(10); }
+            if (r.Flag()) { MaxUpdateDelay = r.Int(10); MaxPacketSize = r.Int(10); }
+            if (!r.Flag()) return;
+            int prevSeq = -4;
+            while (r.Flag())
+            {
+                if (r.Flag())
+                {
+                    if (r.Flag()) prevSeq = (prevSeq + 1) & 0x7f;
+                    else prevSeq = r.Flag() ? r.Int(7) : -2;
+                }
+                int at = r.Position;
+                int tag = r.Int(7) + 1024;
+                if (messagesOnly && tag != 1032 && tag != 1107) return;
+                if (!events.TryGetValue(tag, out var ev)) throw new TribesDecodeException("unknown event class " + tag, at);
+                Trace?.Invoke($"EV {ev.Name} seq={prevSeq} @{at}");
+                ev.Read(r);
+                Count(EventCounts, ev.Name);
+            }
+        }
+
+        void ReadGhosts(TribesBitReader r)
+        {
+            bool ghostAlways = r.Flag();
+            int idBits = r.Int(3) + 3;
+            Trace?.Invoke($"GHOSTS always={ghostAlways} idBits={idBits} @{r.Position}");
+            while (r.Flag())
+            {
+                int index = r.Int(idBits);
+                if (r.Flag())
+                {
+                    if (Ghosts[index] == null) throw new TribesDecodeException("delete of unknown ghost " + index, r.Position);
+                    Ghosts[index] = null;
+                    continue;
+                }
+                var g = Ghosts[index];
+                if (g == null)
+                {
+                    if (ghostAlways) r.UInt(32);
+                    int at = r.Position;
+                    int tag = r.Int(10);
+                    if (!ghostClasses.TryGetValue(tag, out var created)) throw new TribesDecodeException("unknown ghost class " + tag, at);
+                    g = new TribesGhost { Index = index, Tag = tag, Class = created.Name };
+                    Ghosts[index] = g;
+                }
+                int start = r.Position;
+                var f = new Fields(r, this, Trace != null);
+                try { ghostClasses[g.Tag].Read(f, g); }
+                catch (TribesDecodeException)
+                {
+                    Trace?.Invoke($"GH {index} {g.Class} @{start} PARTIAL{f}");
+                    throw;
+                }
+                Trace?.Invoke($"GH {index} {g.Class} @{start} bits={r.Position - start}{f}");
+                g.Updates++;
+                Count(GhostCounts, g.Class);
+            }
+            if (ghostAlways && r.Flag()) GhostAlwaysDone = true;
+        }
+
+        void ReadControl(TribesBitReader r)
+        {
+            GuiMode = r.Int(3);
+            ScoresVisible = r.Flag();
+            LastMoveAck = (int)r.UInt(32);
+            Trace?.Invoke($"PSC mode={GuiMode} ack={LastMoveAck} @{r.Position}");
+            if (!r.Flag()) { ControlGhost = -1; return; }
+            DamageFlash = r.Int(8) / 255f;
+            ControlGhost = r.Int(10);
+            if (ControlGhost != 1023)
+            {
+                var g = Ghosts[ControlGhost];
+                if (g == null) throw new TribesDecodeException("control object is unknown ghost " + ControlGhost, r.Position);
+                if (controlReaders.TryGetValue(g.Tag, out var read))
+                {
+                    var f = new Fields(r, this, Trace != null);
+                    read(f);
+                    Trace?.Invoke($"CONTROL {ControlGhost} {g.Class}{f}");
+                }
+            }
+            if (GuiMode == InventoryGuiMode)
+            {
+                while (r.Flag())
+                {
+                    int word = r.Int(4);
+                    if (r.Flag()) Shopping[word] = r.UInt(32);
+                    if (r.Flag()) Buying[word] = r.UInt(32);
+                    ShopVersion++;
+                }
+            }
+            if (r.Flag()) { Array.Clear(Inventory, 0, Inventory.Length); InventoryVersion++; }
+            while (r.Flag()) { int type = r.Int(ItemTypeBits); Inventory[type] += r.SignedInt(10); InventoryVersion++; }
+            if (GuiMode == CommandGuiMode)
+            {
+                int block = r.Int(8);
+                while (r.Flag())
+                {
+                    for (int i = 0; i < 8; i++)
+                    {
+                        if (r.Flag())
+                        {
+                            var t = CommandTargets[block] ??= new TribesCommandTarget();
+                            t.X = r.Int(11); t.Y = r.Int(11); t.Team = r.Int(3); t.Kind = r.Int(2);
+                            if (block < 128) t.Extra = r.Int(3);
+                            else t.Extra = (r.Flag() ? 1 : 0) | (r.Flag() ? 2 : 0);
+                            t.DataGroup = r.Int(6);
+                            t.DataBlock = r.Int(GroupBits(t.DataGroup));
+                            CommandTargetsVersion++;
+                        }
+                        else if (CommandTargets[block] != null)
+                        {
+                            CommandTargets[block] = null;
+                            CommandTargetsVersion++;
+                        }
+                        block = (block + 1) & 0xff;
+                    }
+                }
+            }
+            else if (GuiMode == PlayGuiMode)
+            {
+                if (r.Flag()) { r.Int(10); r.Int(10); }
+                while (r.Flag()) { r.Int(3); r.UInt(32); }
+            }
+        }
+
+        public const int PlayGuiMode = 1, CommandGuiMode = 2, InventoryGuiMode = 4;
+        const int ItemTypeBits = 8;
+
+        public int GroupBits(int group)
+        {
+            uint v = (uint)GroupCounts[group] + 1u;
+            int bits = 0;
+            while (v != 0) { bits++; v >>= 1; }
+            return bits;
+        }
+
+        int BlockId(TribesBitReader r, int group)
+        {
+            int id = r.Int(8) - 1;
+            if (id >= GroupCounts[group] && GroupCounts[group] > 0)
+                throw new TribesDecodeException($"reference {id} outside datablock group {group} size {GroupCounts[group]}", r.Position);
+            return id;
+        }
+    }
+}
