@@ -1,0 +1,6 @@
+bin/
+obj/
+*.rec
+*.mp4
+*.mkv
+*.webm
