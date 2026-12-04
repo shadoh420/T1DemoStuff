@@ -39,10 +39,24 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
             PhysicalPath = physicalPath;
         }
 
+        public TribesMountDefinition(
+            string mountId,
+            int ordinal,
+            TribesMountKind kind,
+            byte[] sourceBytes)
+        {
+            MountId = mountId;
+            Ordinal = ordinal;
+            Kind = kind;
+            PhysicalPath = null;
+            SourceBytes = sourceBytes;
+        }
+
         public string MountId { get; }
         public int Ordinal { get; }
         public TribesMountKind Kind { get; }
         public string PhysicalPath { get; }
+        public byte[] SourceBytes { get; }
     }
 
     public sealed class TribesMountIdentity
@@ -439,6 +453,32 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
             }
         }
 
+        protected static bool TrySnapshotSource(
+            TribesMountDefinition definition,
+            TribesReadLimits limits,
+            out byte[] bytes,
+            out TribesDiagnostic diagnostic)
+        {
+            if (definition.SourceBytes != null)
+            {
+                long maximumBytes = Math.Min(limits.MaximumInputBytes,
+                    TribesResourceCatalog.MaximumAggregateSourceBytes);
+                if (definition.SourceBytes.LongLength > maximumBytes)
+                {
+                    bytes = null;
+                    return TribesResourceCatalog.Fail(
+                        TribesDiagnosticCode.InputTooLarge, "sourceBytes",
+                        "bounded source", definition.SourceBytes.LongLength.ToString(
+                            CultureInfo.InvariantCulture), out diagnostic);
+                }
+                bytes = definition.SourceBytes;
+                diagnostic = new TribesDiagnostic(TribesDiagnosticCode.None);
+                return true;
+            }
+            return TrySnapshotFile(definition.PhysicalPath, definition.MountId,
+                limits, out _, out bytes, out diagnostic);
+        }
+
         protected static bool TrySnapshotFile(
             string physicalPath,
             string mountId,
@@ -738,8 +778,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
             out TribesDiagnostic diagnostic)
         {
             mount = null;
-            if (!TrySnapshotFile(definition.PhysicalPath, definition.MountId,
-                limits, out _, out byte[] bytes, out diagnostic))
+            if (!TrySnapshotSource(definition, limits, out byte[] bytes, out diagnostic))
                 return false;
             if (bytes.Length < 4 || bytes[0] != 0x50 || bytes[1] != 0x4b ||
                 !((bytes[2] == 0x03 && bytes[3] == 0x04) ||
@@ -911,8 +950,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
             out TribesDiagnostic diagnostic)
         {
             mount = null;
-            if (!TrySnapshotFile(definition.PhysicalPath, definition.MountId,
-                limits, out _, out byte[] bytes, out diagnostic))
+            if (!TrySnapshotSource(definition, limits, out byte[] bytes, out diagnostic))
                 return false;
             try
             {

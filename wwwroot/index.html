@@ -6,6 +6,7 @@
   <title>T1 Demo Studio</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="studio.css">
+  <script defer src="backend.js"></script>
   <script defer src="renderer3d.js"></script>
   <script defer src="audio.js"></script>
   <script defer src="studio.js"></script>
@@ -21,6 +22,7 @@
       <button id="add">Open recordings</button>
     </div>
     <input id="files" type="file" accept=".rec" multiple hidden>
+    <input id="tribesFiles" type="file" webkitdirectory multiple hidden>
   </header>
   <main>
     <aside id="sidebar">
@@ -51,7 +53,7 @@
           <button id="statsPage" disabled title="Server, missions, players and a stat sheet for this recording">Stats</button>
           <span id="view">3D Replay</span>
           <button id="toggleSource" hidden>Show 3D view</button>
-          <button id="native" disabled>Play in Tribes</button>
+          <button id="native" class="desktop-only" disabled>Play in Tribes</button>
         </div>
       </div>
 
@@ -120,40 +122,40 @@
       <div class="strip">
         <button id="attach" disabled>Open capture</button>
         <input type="file" id="media" accept="video/*,.mkv" hidden>
-        <button id="capture" disabled>Record window</button>
+        <button id="capture" class="desktop-only" disabled>Record window</button>
         <label>Video time at demo zero (s) <input id="offset" type="number" value="0" step=".1" disabled></label>
       </div>
 
-      <h2>Export clip</h2>
+      <h2 id="exportHeading">Export clip</h2>
       <div class="strip">
         <label>From (s) <input id="from" type="number" min="0" step=".1" value="0"></label>
         <button id="markIn" disabled>Set in</button>
         <label>To (s) <input id="to" type="number" min="0" step=".1" value="0"></label>
         <button id="markOut" disabled>Set out</button>
-        <select id="exportSource" aria-label="Export source">
+        <select id="exportSource" class="desktop-only" aria-label="Export source">
           <option value="3d">3D View</option>
           <option value="video" disabled>Attached Video</option>
         </select>
-        <select id="exportRes" aria-label="Export resolution">
+        <select id="exportRes" class="desktop-only" aria-label="Export resolution">
           <option value="1280x720" selected>720p</option>
           <option value="1920x1080">1080p</option>
           <option value="854x480">480p</option>
         </select>
-        <select id="exportFps" aria-label="Export frame rate">
+        <select id="exportFps" class="desktop-only" aria-label="Export frame rate">
           <option value="30" selected>30 fps</option>
           <option value="60">60 fps</option>
         </select>
-        <select id="format" aria-label="Clip format">
+        <select id="format" class="desktop-only" aria-label="Clip format">
           <option>MP4</option>
           <option>MKV</option>
         </select>
-        <button id="export" disabled>Export</button>
-        <button id="cancelExport" hidden>Cancel</button>
+        <button id="export" class="desktop-only" disabled>Export</button>
+        <button id="cancelExport" class="desktop-only" hidden>Cancel</button>
       </div>
 
       <div class="strip">
         <button id="keep" disabled>Keep clip</button>
-        <button id="exportReel" disabled>Export cut list</button>
+        <button id="exportReel" class="desktop-only" disabled>Export cut list</button>
         <button id="saveList" disabled>Save cut list</button>
         <button id="openList">Open cut list</button>
         <input id="cutFile" type="file" accept=".json" hidden>

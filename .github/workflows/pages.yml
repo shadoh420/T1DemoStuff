@@ -1,0 +1,77 @@
+name: Deploy T1 Demo Studio to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Publish WebAssembly backend
+        run: dotnet publish Wasm/T1DemoStudio.Wasm.csproj -c Release -o dist/wasm
+
+      - name: Assemble static site
+        run: |
+          mkdir -p dist/site
+          cp -r wwwroot/. dist/site/
+          cp -r dist/wasm/wwwroot/_framework dist/site/_framework
+          touch dist/site/.nojekyll
+
+      - name: Bundle stock Tribes 1 asset pack (optional)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STOCK_ASSETS_TAG: ${{ vars.STOCK_ASSETS_TAG || 'stock-t1-base' }}
+        run: |
+          if gh release download "$STOCK_ASSETS_TAG" -p '*.zip' -D dist/release 2>/dev/null; then
+            mkdir -p dist/site/base
+            for z in dist/release/*.zip; do
+              unzip -qo "$z" -d dist/site/base
+            done
+          elif [ -d assets/base ]; then
+            mkdir -p dist/site/base
+            cp -r assets/base/. dist/site/base/
+          else
+            echo "No stock-t1-base release asset or assets/base/ folder found; deploying without built-in stock assets."
+          fi
+
+          if [ -d dist/site/base ] && [ ! -f dist/site/base/assets-manifest.json ]; then
+            python3 scripts/pack_stock_assets.py --manifest-only dist/site/base
+          fi
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/site
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

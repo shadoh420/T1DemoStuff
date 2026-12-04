@@ -77,8 +77,10 @@
     _fetchBuffer(name) {
       if (!name || this.buffers.has(name) || this.pending.has(name) || !this.ctx) return;
       this.pending.add(name);
-      fetch('/api/assets/audio?name=' + encodeURIComponent(name), { headers: { 'X-Studio-Key': this.apiKey } })
-        .then(r => r.ok ? r.arrayBuffer() : null)
+      const loader = global.StudioBackend
+        ? global.StudioBackend.loadAudio(name)
+        : fetch('/api/assets/audio?name=' + encodeURIComponent(name), { headers: { 'X-Studio-Key': this.apiKey } }).then(r => r.ok ? r.arrayBuffer() : null);
+      loader
         .then(buf => buf && this.ctx ? this.ctx.decodeAudioData(buf) : null)
         .then(decoded => {
           this.buffers.set(name, decoded);

@@ -1090,10 +1090,14 @@
       this._enqueueAssetFetch({
         token,
         run: () => {
-          const q = new URLSearchParams({ session: sessionKey, path: texName });
-          if (normSkin) q.set('skin', normSkin);
-          return fetch('/api/assets/texture?' + q, { headers: { 'X-Studio-Key': apiKey } })
-            .then(r => r.ok ? r.blob() : null)
+          const loadTex = global.StudioBackend
+            ? global.StudioBackend.loadTexture(sessionKey, texName, normSkin)
+            : (() => {
+                const q = new URLSearchParams({ session: sessionKey, path: texName });
+                if (normSkin) q.set('skin', normSkin);
+                return fetch('/api/assets/texture?' + q, { headers: { 'X-Studio-Key': apiKey } }).then(r => r.ok ? r.blob() : null);
+              })();
+          return loadTex
             .then(blob => blob ? createImageBitmap(blob) : null)
             .then(bmp => {
               if (!bmp || token !== this._loadToken || !this.gpu) { try { bmp?.close(); } catch {} return; }
@@ -1131,7 +1135,7 @@
       });
     }
 
-    async loadDemoAssets(demo, apiKey, onUpdate) {
+    async loadDemoAssets(demo, apiKey, onUpdate, onProgress) {
       if (!this.gpu || !demo?.scene) return false;
       const token = ++this._loadToken;
       this._clearGpuAssets();
@@ -1139,17 +1143,22 @@
       this.assetStats.loading = true;
       if (onUpdate) onUpdate();
       try {
-        const res = await fetch('/api/assets/session', {
-          method: 'POST',
-          headers: { 'X-Studio-Key': apiKey, 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            volumes: sc.volumes || [],
-            palette: sc.palette || '',
-            ted: sc.terrain?.ted || ''
-          })
-        });
-        if (!res.ok || token !== this._loadToken) return false;
-        const info = await res.json();
+        let info;
+        if (global.StudioBackend) {
+          info = await global.StudioBackend.ensureSession(sc.volumes || [], sc.palette || '', sc.terrain?.ted || '', onProgress);
+        } else {
+          const res = await fetch('/api/assets/session', {
+            method: 'POST',
+            headers: { 'X-Studio-Key': apiKey, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              volumes: sc.volumes || [],
+              palette: sc.palette || '',
+              ted: sc.terrain?.ted || ''
+            })
+          });
+          info = res.ok ? await res.json() : null;
+        }
+        if (!info || token !== this._loadToken) return false;
         if (!info.hasAssets || !info.sessionKey || token !== this._loadToken) {
           this.assetStats.loading = false;
           if (onUpdate) onUpdate();
@@ -1165,9 +1174,10 @@
             this._enqueueAssetFetch({
               token,
               run: () => {
-                const q = new URLSearchParams({ session: sk, path: bmpName });
-                return fetch('/api/assets/texture?' + q, { headers: { 'X-Studio-Key': apiKey } })
-                  .then(r => r.ok ? r.blob() : null)
+                const loadTex = global.StudioBackend
+                  ? global.StudioBackend.loadTexture(sk, bmpName, '')
+                  : fetch('/api/assets/texture?' + new URLSearchParams({ session: sk, path: bmpName }), { headers: { 'X-Studio-Key': apiKey } }).then(r => r.ok ? r.blob() : null);
+                return loadTex
                   .then(blob => blob ? createImageBitmap(blob) : null)
                   .then(bmp => bmp && hKey.startsWith('flag') ? keyBlack(bmp) : bmp)
                   .then(bmp => {
@@ -1187,9 +1197,10 @@
           this._enqueueAssetFetch({
             token,
             run: () => {
-              const q = new URLSearchParams({ session: sk, path: fName + '.000.png' });
-              return fetch('/api/assets/texture?' + q, { headers: { 'X-Studio-Key': apiKey } })
-                .then(r => r.ok ? r.blob() : null)
+              const loadTex = global.StudioBackend
+                ? global.StudioBackend.loadTexture(sk, fName + '.000.png', '')
+                : fetch('/api/assets/texture?' + new URLSearchParams({ session: sk, path: fName + '.000.png' }), { headers: { 'X-Studio-Key': apiKey } }).then(r => r.ok ? r.blob() : null);
+              return loadTex
                 .then(blob => blob ? createImageBitmap(blob) : null)
                 .then(img => {
                   if (!img || token !== this._loadToken) { try { img?.close(); } catch {} return; }
@@ -1204,15 +1215,21 @@
         // 1. Load terrain + its textures FIRST so the ground is crisp immediately
         if (sc.terrain?.ted) {
           try {
-            const q = new URLSearchParams({
-              session: this._sessionKey,
-              ted: sc.terrain.ted,
-              ox: String(sc.terrain.originX ?? 0),
-              oy: String(sc.terrain.originY ?? 0)
-            });
-            const r = await fetch('/api/assets/terrain?' + q, { headers: { 'X-Studio-Key': apiKey } });
-            if (r.ok && token === this._loadToken) {
-              const parsed = parseTerrainBinary(await r.arrayBuffer());
+            let buf;
+            if (global.StudioBackend) {
+              buf = await global.StudioBackend.loadTerrain(this._sessionKey, sc.terrain.ted, sc.terrain.originX ?? 0, sc.terrain.originY ?? 0);
+            } else {
+              const q = new URLSearchParams({
+                session: this._sessionKey,
+                ted: sc.terrain.ted,
+                ox: String(sc.terrain.originX ?? 0),
+                oy: String(sc.terrain.originY ?? 0)
+              });
+              const r = await fetch('/api/assets/terrain?' + q, { headers: { 'X-Studio-Key': apiKey } });
+              buf = r.ok ? await r.arrayBuffer() : null;
+            }
+            if (buf && token === this._loadToken) {
+              const parsed = parseTerrainBinary(buf);
               if (token === this._loadToken) {
                 const uploaded = this._uploadBatches(parsed.batches);
                 this._terrainGpu = { cells: parsed.cells, batches: uploaded };
@@ -1246,10 +1263,16 @@
 
         for (const dis of interiorPaths) {
           tasks.push((async () => {
-            const q = new URLSearchParams({ session: this._sessionKey, path: dis });
-            const r = await fetch('/api/assets/interior?' + q, { headers: { 'X-Studio-Key': apiKey } });
-            if (!r.ok || token !== this._loadToken) { this._interiors.set(dis.toLowerCase(), null); return; }
-            const { batches } = parseBatches(await r.arrayBuffer());
+            let buf;
+            if (global.StudioBackend) {
+              buf = await global.StudioBackend.loadInterior(this._sessionKey, dis);
+            } else {
+              const q = new URLSearchParams({ session: this._sessionKey, path: dis });
+              const r = await fetch('/api/assets/interior?' + q, { headers: { 'X-Studio-Key': apiKey } });
+              buf = r.ok ? await r.arrayBuffer() : null;
+            }
+            if (!buf || token !== this._loadToken) { this._interiors.set(dis.toLowerCase(), null); return; }
+            const { batches } = parseBatches(buf);
             if (token !== this._loadToken) return;
             const uploaded = this._uploadBatches(batches);
             this._interiors.set(dis.toLowerCase(), { batches: uploaded });
@@ -1261,10 +1284,15 @@
 
         for (const dts of shapePaths) {
           tasks.push((async () => {
-            const q = new URLSearchParams({ session: this._sessionKey, path: dts });
-            const r = await fetch('/api/assets/shape?' + q, { headers: { 'X-Studio-Key': apiKey } });
-            if (!r.ok || token !== this._loadToken) { this._shapes.set(dts.toLowerCase(), null); return; }
-            const buf = await r.arrayBuffer();
+            let buf;
+            if (global.StudioBackend) {
+              buf = await global.StudioBackend.loadShape(this._sessionKey, dts);
+            } else {
+              const q = new URLSearchParams({ session: this._sessionKey, path: dts });
+              const r = await fetch('/api/assets/shape?' + q, { headers: { 'X-Studio-Key': apiKey } });
+              buf = r.ok ? await r.arrayBuffer() : null;
+            }
+            if (!buf || token !== this._loadToken) { this._shapes.set(dts.toLowerCase(), null); return; }
             const { batches, nextOffset } = parseBatches(buf);
             const anim = parseShapeAnim(buf, nextOffset, batches);
             const morph = anim ? null : parseShapeMorph(buf, nextOffset, batches);

@@ -1,10 +1,12 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Runtime.Versioning;
 using System.Text;
 using ArenaPrototype.MapCompatibility.Tribes.Formats;
 
 record AudioCueMix(double TimeSec, string File, float Gain, float Pan);
+record HudFontInfo(int Height, int CellWidth, int Flags, int Baseline, int Spacing, Dictionary<int, int[]> Glyphs);
 
 sealed class TribesGameFiles
 {
@@ -35,6 +37,8 @@ sealed class TribesGameFiles
     };
 
     readonly object _gate = new();
+    readonly bool _memoryMode;
+    readonly ConcurrentDictionary<string, byte[]> _memoryArchives = new(StringComparer.OrdinalIgnoreCase);
     string _tribesRoot;
     readonly ConcurrentDictionary<string, DemoCatalogSession> _sessions = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, byte[]> _meshCache = new(StringComparer.OrdinalIgnoreCase);
@@ -49,7 +53,15 @@ sealed class TribesGameFiles
         get { lock (_gate) return _tribesRoot; }
     }
 
-    public bool HasAssets => !string.IsNullOrEmpty(TribesRoot) && Directory.Exists(Path.Combine(TribesRoot, "base"));
+    public bool HasAssets => _memoryMode
+        ? !_memoryArchives.IsEmpty
+        : (!string.IsNullOrEmpty(TribesRoot) && Directory.Exists(Path.Combine(TribesRoot, "base")));
+
+    public TribesGameFiles(bool memoryMode)
+    {
+        _memoryMode = memoryMode;
+        if (!memoryMode) _tribesRoot = DetectTribesRoot();
+    }
 
     public TribesGameFiles(string initialRoot)
     {
@@ -57,6 +69,50 @@ sealed class TribesGameFiles
             _tribesRoot = Path.GetFullPath(initialRoot);
         else
             _tribesRoot = DetectTribesRoot();
+    }
+
+    public bool RegisterArchive(string fileName, byte[] data)
+    {
+        if (string.IsNullOrWhiteSpace(fileName) || data == null || data.Length < 4) return false;
+        if (!TryDetectMountKind(data, out _)) return false;
+        string bare = Path.GetFileName(fileName.Replace('\\', '/'));
+        if (string.IsNullOrWhiteSpace(bare)) return false;
+        _memoryArchives[bare] = data;
+        lock (_gate)
+        {
+            if (IsAudioOnlyVolume(bare))
+            {
+                foreach (var a in _audioMounts.Values) a.Dispose();
+                _audioMounts.Clear();
+                _audioCache.Clear();
+                _audioMountsLoaded = false;
+            }
+            else
+            {
+                foreach (var s in _sessions.Values) s.Dispose();
+                _sessions.Clear();
+                _meshCache.Clear();
+                _texCache.Clear();
+            }
+        }
+        return true;
+    }
+
+    public void ClearMemoryArchives()
+    {
+        lock (_gate)
+        {
+            _memoryArchives.Clear();
+            foreach (var s in _sessions.Values) s.Dispose();
+            _sessions.Clear();
+            _meshCache.Clear();
+            _texCache.Clear();
+            foreach (var a in _audioMounts.Values) a.Dispose();
+            _audioMounts.Clear();
+            _audioCache.Clear();
+            _pcmCache.Clear();
+            _audioMountsLoaded = false;
+        }
     }
 
     public static bool IsValidTribesRoot(string path)
@@ -115,6 +171,21 @@ sealed class TribesGameFiles
         public void Dispose() => Catalog?.Dispose();
     }
 
+    static bool TryDetectMountKind(ReadOnlySpan<byte> hdr, out TribesMountKind kind)
+    {
+        kind = TribesMountKind.Pvol;
+        if (hdr.Length < 4) return false;
+        if (hdr[0] == (byte)'P' && hdr[1] == (byte)'K') { kind = TribesMountKind.Zip; return true; }
+        if ((hdr[0] == (byte)'P' && hdr[1] == (byte)'V' && hdr[2] == (byte)'O' && hdr[3] == (byte)'L') ||
+            (hdr[0] == (byte)' ' && hdr[1] == (byte)'V' && hdr[2] == (byte)'O' && hdr[3] == (byte)'L') ||
+            (hdr[0] == (byte)'V' && hdr[1] == (byte)'O' && hdr[2] == (byte)'L' && hdr[3] == (byte)' '))
+        {
+            kind = TribesMountKind.Pvol;
+            return true;
+        }
+        return false;
+    }
+
     static bool TryDetectMountKind(string path, out TribesMountKind kind)
     {
         kind = TribesMountKind.Pvol;
@@ -123,17 +194,50 @@ sealed class TribesGameFiles
             Span<byte> hdr = stackalloc byte[4];
             using var fs = File.OpenRead(path);
             if (fs.Read(hdr) < 4) return false;
-            if (hdr[0] == (byte)'P' && hdr[1] == (byte)'K') { kind = TribesMountKind.Zip; return true; }
-            if (hdr[0] == (byte)'P' && hdr[1] == (byte)'V' && hdr[2] == (byte)'O' && hdr[3] == (byte)'L') { kind = TribesMountKind.Pvol; return true; }
+            return TryDetectMountKind(hdr, out kind);
         }
         catch { }
         return false;
     }
 
+    static bool IsAudioOnlyVolume(string name)
+    {
+        string lower = name.Replace('\\', '/').ToLowerInvariant();
+        if (lower.Contains("voices/") || lower.EndsWith("sound.vol") || lower.EndsWith("sound.zip")) return true;
+        string bare = Path.GetFileNameWithoutExtension(lower);
+        return bare.StartsWith("male") || bare.StartsWith("female");
+    }
+
+    static List<string> ArchiveCandidates(string requested, bool isTed)
+    {
+        string bare = Path.GetFileName(requested.Replace('\\', '/'));
+        var candidates = new List<string>();
+        if (isTed)
+        {
+            string stem = Path.GetFileNameWithoutExtension(bare);
+            candidates.Add(stem + ".ted");
+            candidates.Add(bare);
+        }
+        else
+        {
+            candidates.Add(bare);
+            if (bare.EndsWith(".vol", StringComparison.OrdinalIgnoreCase))
+                candidates.Add(bare[..^4] + ".zip");
+            else if (bare.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                candidates.Add(bare[..^4] + ".vol");
+            else
+            {
+                candidates.Add(bare + ".vol");
+                candidates.Add(bare + ".zip");
+            }
+        }
+        return candidates;
+    }
+
     public string EnsureSession(IReadOnlyList<string> volumes, string palette, string ted)
     {
         string root = TribesRoot;
-        if (string.IsNullOrEmpty(root))
+        if (!_memoryMode && string.IsNullOrEmpty(root))
             throw new InvalidOperationException("No Tribes installation folder configured.");
         var volList = (volumes ?? Array.Empty<string>())
             .Where(v => !string.IsNullOrWhiteSpace(v))
@@ -142,7 +246,7 @@ sealed class TribesGameFiles
             .ToList();
         string pal = string.IsNullOrWhiteSpace(palette) ? "lush.day.ppl" : palette.Trim();
         string tedFile = ted?.Trim() ?? "";
-        string key = root + "|" + pal.ToLowerInvariant() + "|" + tedFile.ToLowerInvariant() + "|" +
+        string key = (_memoryMode ? "mem" : root) + "|" + pal.ToLowerInvariant() + "|" + tedFile.ToLowerInvariant() + "|" +
             string.Join(",", volList.Select(v => v.ToLowerInvariant()));
         if (_sessions.ContainsKey(key)) return key;
 
@@ -151,19 +255,24 @@ sealed class TribesGameFiles
         void TryAddArchive(string fileName, bool isTed = false)
         {
             if (mounts.Count >= TribesResourceCatalog.MaximumMounts || string.IsNullOrWhiteSpace(fileName)) return;
+            if (_memoryMode)
+            {
+                foreach (var cand in ArchiveCandidates(fileName, isTed))
+                {
+                    if (_memoryArchives.TryGetValue(cand, out var bytes) && addedFiles.Add(cand) && TryDetectMountKind(bytes, out var kind))
+                    {
+                        string id = $"m{mounts.Count}_{SanitizeId(Path.GetFileNameWithoutExtension(cand))}";
+                        mounts.Add(new TribesMountDefinition(id, mounts.Count, kind, bytes));
+                        return;
+                    }
+                }
+                return;
+            }
             string found = FindArchiveFile(root, fileName, isTed);
             if (found == null || !addedFiles.Add(found)) return;
-            if (!TryDetectMountKind(found, out var kind)) return;
-            string id = $"m{mounts.Count}_{SanitizeId(Path.GetFileNameWithoutExtension(found))}";
-            mounts.Add(new TribesMountDefinition(id, mounts.Count, kind, found));
-        }
-
-        static bool IsAudioOnlyVolume(string name)
-        {
-            string lower = name.Replace('\\', '/').ToLowerInvariant();
-            if (lower.Contains("voices/") || lower.EndsWith("sound.vol") || lower.EndsWith("sound.zip")) return true;
-            string bare = Path.GetFileNameWithoutExtension(lower);
-            return bare.StartsWith("male") || bare.StartsWith("female");
+            if (!TryDetectMountKind(found, out var fkind)) return;
+            string fid = $"m{mounts.Count}_{SanitizeId(Path.GetFileNameWithoutExtension(found))}";
+            mounts.Add(new TribesMountDefinition(fid, mounts.Count, fkind, found));
         }
 
         // Priority order: mission TED, matching map volume, demo-referenced visual volumes, then stock volumes.
@@ -324,9 +433,9 @@ sealed class TribesGameFiles
     static readonly string[] HudFontNames = { "if_w_10b.pft", "sf_red_10b.pft", "sf_yellow_10b.pft", "if_g_10b.pft", "if_g_8.pft", "if_dg_8.pft" };
 
     // Glyph metrics of each stock HUD font; the page is served by the texture endpoint as "<font>.000.png".
-    public Dictionary<string, object> GetHudFonts(string sessionKey)
+    public Dictionary<string, HudFontInfo> GetHudFonts(string sessionKey)
     {
-        var result = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        var result = new Dictionary<string, HudFontInfo>(StringComparer.OrdinalIgnoreCase);
         if (!_sessions.TryGetValue(sessionKey, out var session)) return result;
         foreach (string name in HudFontNames)
         {
@@ -340,7 +449,7 @@ sealed class TribesGameFiles
             for (int c = 32; c < 256; c++)
                 if (font.TryGetGlyph((char)c, out var g) && g.Page == 0)
                     glyphs[c] = new int[] { g.X, g.Y, g.Width, g.Height, g.Baseline };
-            result[name] = new { height = font.Height, cellWidth = font.Width, flags = font.Flags, baseline = font.Baseline, spacing = font.Spacing, glyphs };
+            result[name] = new HudFontInfo(font.Height, font.Width, font.Flags, font.Baseline, font.Spacing, glyphs);
         }
         return result;
     }
@@ -424,27 +533,7 @@ sealed class TribesGameFiles
 
     static string FindArchiveFile(string root, string requested, bool isTed)
     {
-        string bare = Path.GetFileName(requested.Replace('\\', '/'));
-        var candidates = new List<string>();
-        if (isTed)
-        {
-            string stem = Path.GetFileNameWithoutExtension(bare);
-            candidates.Add(stem + ".ted");
-            candidates.Add(bare);
-        }
-        else
-        {
-            candidates.Add(bare);
-            if (bare.EndsWith(".vol", StringComparison.OrdinalIgnoreCase))
-                candidates.Add(bare[..^4] + ".zip");
-            else if (bare.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
-                candidates.Add(bare[..^4] + ".vol");
-            else
-            {
-                candidates.Add(bare + ".vol");
-                candidates.Add(bare + ".zip");
-            }
-        }
+        var candidates = ArchiveCandidates(requested, isTed);
         // The known folders first, then any other mod folder (opencall2, opencall3, ...) and its missions.
         var mods = Directory.Exists(root) ? Directory.GetDirectories(root).Select(Path.GetFileName)
             .SelectMany(d => new[] { d, Path.Combine(d, "missions") }) : Enumerable.Empty<string>();
@@ -1277,9 +1366,34 @@ sealed class TribesGameFiles
         lock (_gate)
         {
             if (_audioMountsLoaded) return;
+            var limits = new TribesReadLimits(maximumInputBytes: 256L * 1024 * 1024, maximumCollectionCount: 500_000);
+            if (_memoryMode)
+            {
+                void MountMem(string key, params string[] names)
+                {
+                    foreach (var n in names)
+                    {
+                        if (!_memoryArchives.TryGetValue(n, out var bytes) || !TryDetectMountKind(bytes, out var kind)) continue;
+                        var def = new TribesMountDefinition(SanitizeId(key), 0, kind, bytes);
+                        if (TribesResourceCatalog.TryBuild(new[] { def }, out var cat, out _, limits))
+                        {
+                            _audioMounts[key] = cat;
+                            return;
+                        }
+                    }
+                }
+                MountMem("sound", "sound.vol", "sound.zip");
+                foreach (var gender in new[] { "male", "female" })
+                    for (int i = 1; i <= 5; i++)
+                    {
+                        string v = gender + i;
+                        MountMem(v, v + ".vol", v + ".zip");
+                    }
+                _audioMountsLoaded = true;
+                return;
+            }
             string root = _tribesRoot;
             if (string.IsNullOrEmpty(root)) { _audioMountsLoaded = true; return; }
-            var limits = new TribesReadLimits(maximumInputBytes: 256L * 1024 * 1024, maximumCollectionCount: 500_000);
             void MountSingle(string key, params string[] relPaths)
             {
                 foreach (var rel in relPaths)
@@ -1405,6 +1519,7 @@ sealed class TribesGameFiles
         return false;
     }
 
+    [UnsupportedOSPlatform("browser")]
     async Task<short[]> DecodePcmMono44kAsync(string ffmpegPath, string soundName, CancellationToken cancel)
     {
         if (_pcmCache.TryGetValue(soundName, out var cached)) return cached;
@@ -1443,6 +1558,7 @@ sealed class TribesGameFiles
         return samples;
     }
 
+    [UnsupportedOSPlatform("browser")]
     public async Task<bool> BuildExportAudioWavAsync(
         string ffmpegPath, string outputWavPath, double durationSec,
         IReadOnlyList<AudioCueMix> cues, CancellationToken cancel)

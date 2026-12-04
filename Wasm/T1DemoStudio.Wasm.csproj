@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk.WebAssembly">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <WasmEnableThreads>false</WasmEnableThreads>
+    <WasmFingerprintAssets>false</WasmFingerprintAssets>
+    <OverrideHtmlAssetPlaceholders>false</OverrideHtmlAssetPlaceholders>
+    <Version>0.1.0</Version>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\DemoIndex.cs" Link="DemoIndex.cs" />
+    <Compile Include="..\DemoInfo.cs" Link="DemoInfo.cs" />
+    <Compile Include="..\TribesGameFiles.cs" Link="TribesGameFiles.cs" />
+    <Compile Include="..\Wire\*.cs" Link="Wire\%(Filename)%(Extension)" />
+    <Compile Include="..\Formats\*.cs" Link="Formats\%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

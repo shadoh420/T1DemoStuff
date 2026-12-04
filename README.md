@@ -71,6 +71,21 @@ dotnet run --project T1DemoStudio.csproj -- --index "C:\Demos\match.rec"
 
 Writes JSON containing metadata, events, route points, and the decoded 3D scene (`Players`, `Statics`, `Actors`, `Controls`, `Bounds`) to standard output. Browser upload limit is 128 MiB per recording.
 
+## Online deployment (GitHub Pages)
+
+T1 Demo Studio can also run purely in the browser as a static site (via `.NET 9` WebAssembly in `Wasm/T1DemoStudio.Wasm.csproj`), supporting all 1.11, 1.40, and 1.41 `.rec` files with zero server backend.
+
+1. In GitHub repository settings, open **Settings -> Pages** and set **Source** to **GitHub Actions**.
+2. Push to `main` (or run the **Deploy T1 Demo Studio to GitHub Pages** workflow). The workflow builds `Wasm/T1DemoStudio.Wasm.csproj`, combines `_framework/` with `wwwroot/`, and deploys to GitHub Pages.
+3. Optional — bundle a stock Tribes 1 asset pack so visitors get 3D terrain, buildings, models, HUD, and sound automatically on demand (only one format — `.zip` or `.vol`, plus `.ted` — is needed for all 1.11/1.40/1.41 demos):
+
+```powershell
+python scripts/pack_stock_assets.py --tribes "C:\realstocktribe" --out stock-t1-base.zip
+gh release create stock-t1-base stock-t1-base.zip --title "Stock Tribes 1 Assets" --notes "Stock base pack for GitHub Pages"
+```
+
+Re-run the Pages workflow after uploading the release. Visitors can also load or drag-and-drop local mod/custom map `.vol`/`.zip`/`.ted` files directly in the browser without uploading anything.
+
 ## License
 
 See [LICENSE](LICENSE) for the GNU General Public License version 3. See [THIRD-PARTY.md](THIRD-PARTY.md) for the decoder notice. Supply your own game installation and recordings.

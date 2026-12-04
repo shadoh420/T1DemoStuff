@@ -48,6 +48,7 @@ label { color: #ccd5d2; }
 #status { color: #a1d6c5; white-space: pre-wrap; margin-top: 10px; }
 .error { color: #ffb398 !important; }
 body.drag { outline: 3px dashed #86cdb3; outline-offset: -5px; }
+body.web-mode .desktop-only { display: none !important; }
 main { transition: grid-template-columns .28s ease, max-width .28s ease; }
 aside { overflow: hidden; transition: padding .28s ease, opacity .2s ease; }
 body.panel-collapsed main { grid-template-columns: 0 1fr; max-width: 100vw; }

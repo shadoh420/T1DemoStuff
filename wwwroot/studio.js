@@ -56,14 +56,28 @@ function events() {
 }
 
 function importFiles(files) {
-  const recs = [...files].filter(f => /\.rec$/i.test(f.name));
-  if (!recs.length) return say('Select one or more .rec files.', true);
+  const all = [...files];
+  const recs = all.filter(f => /\.rec$/i.test(f.name));
+  const archives = StudioBackend.isWeb ? all.filter(f => /\.(vol|zip|ted)$/i.test(f.name)) : [];
+  if (!recs.length && !archives.length) return say(StudioBackend.isWeb ? 'Select .rec files (or .vol/.zip/.ted asset archives).' : 'Select one or more .rec files.', true);
   pending = pending.then(async () => {
+    if (archives.length) {
+      say('Loading ' + archives.length + ' local archive' + (archives.length === 1 ? '' : 's') + '…');
+      const count = await StudioBackend.registerLocalFiles(archives, (done, total, name) => {
+        if (name) say(`Loading local assets (${done + 1}/${total}): ${name}`);
+      });
+      await refreshAssetStatus();
+      if (count && demo && !recs.length) {
+        await renderer3d.loadDemoAssets(demo, key, () => renderCurrentView());
+      }
+      if (count && !recs.length) say(`Loaded ${count} local Tribes archive${count === 1 ? '' : 's'} in browser memory.`);
+    }
+    if (!recs.length) return;
     let failed = 0;
     for (const file of recs) {
       el('importStatus').textContent = 'Reading ' + file.name;
       try {
-        const data = await (await post('index', file)).json();
+        const data = await StudioBackend.indexRecording(file);
         const item = { ...data, file, offset: 0, start: 0, end: data.duration / 1000, at: 0 };
         library.push(item);
         if (!demo) select(item);
@@ -165,9 +179,12 @@ function select(item) {
   if (item.url) el('exportSource').value = 'video'; else el('exportSource').value = '3d';
   mediaView(); seek(item.at); list(); drawTimelineTicks(item);
   if (has3d) {
-    renderer3d.loadDemoAssets(item, key, () => { if (demo === item) renderCurrentView(); });
+    renderer3d.loadDemoAssets(item, key, () => { if (demo === item) renderCurrentView(); }, (done, total, fileName) => {
+      if (demo === item && total > 0 && done < total) say(`Downloading Tribes assets (${done + 1}/${total}): ${fileName}`);
+      else if (demo === item && done === total) say(item.warning || 'Switch cameras (1–6) or select an event to inspect.');
+    });
   }
-  say(item.warning || (has3d ? 'Switch cameras (1–6) or select an event to mark & export a clip.' : item.route.length ? 'Select an event to mark a clip.' : 'No player positions in this recording. Use Play in Tribes for the game view.'), !!item.warning);
+  say(item.warning || (has3d ? (StudioBackend.isWeb ? 'Loading 3D map assets… Switch cameras (1–6) or select an event.' : 'Switch cameras (1–6) or select an event to mark & export a clip.') : item.route.length ? 'Select an event to mark a clip.' : 'No player positions in this recording.' + (StudioBackend.isWeb ? '' : ' Use Play in Tribes for the game view.')), !!item.warning);
 }
 
 function draw2D(targetCtx = ctx, w = canvas.width, h = canvas.height, item = demo, atSec = position) {
@@ -684,11 +701,26 @@ el('exportReel').onclick = async () => {
 let currentTribesRoot = '';
 async function refreshAssetStatus() {
   try {
-    const r = await fetch('/api/assets/status', { headers: { 'X-Studio-Key': key } });
-    if (!r.ok) return;
-    const info = await r.json();
-    currentTribesRoot = info.tribesRoot || '';
+    const info = await StudioBackend.getAssetStatus();
+    if (!info) return;
     const btn = el('tribesFolder');
+    if (StudioBackend.isWeb) {
+      if (info.hostedCount > 0 && info.localCount > 0) {
+        btn.textContent = `Assets: ${info.label} + ${info.localCount} local`;
+        btn.title = 'Stock Tribes assets are built in; click to add a local mod or custom map folder (.vol/.zip/.ted)';
+      } else if (info.hostedCount > 0) {
+        btn.textContent = 'Assets: ' + info.label;
+        btn.title = 'Stock Tribes assets load automatically on demand; click to overlay a local mod or custom map folder';
+      } else if (info.localCount > 0) {
+        btn.textContent = `Assets: ${info.localCount} local`;
+        btn.title = 'Loaded local Tribes archives in browser memory (click to add more)';
+      } else {
+        btn.textContent = 'Load Tribes folder…';
+        btn.title = 'Select your local Tribes base\\ folder (.vol/.zip/.ted) — files stay in your browser and are never uploaded';
+      }
+      return;
+    }
+    currentTribesRoot = info.tribesRoot || '';
     if (info.hasAssets) {
       const folderName = currentTribesRoot.split(/[\\/]/).filter(Boolean).pop() || 'Tribes';
       btn.textContent = 'Assets: ' + folderName;
@@ -700,6 +732,10 @@ async function refreshAssetStatus() {
   } catch {}
 }
 el('tribesFolder').onclick = async () => {
+  if (StudioBackend.isWeb) {
+    el('tribesFiles').click();
+    return;
+  }
   const next = prompt('Enter the path to your local Tribes installation folder (contains base\\*.vol or *.zip):', currentTribesRoot);
   if (!next || !next.trim()) return;
   try {
@@ -714,8 +750,33 @@ el('tribesFolder').onclick = async () => {
     say('Loaded Tribes assets from ' + currentTribesRoot);
   } catch (e) { say(e.message, true); }
 };
+el('tribesFiles').onchange = async e => {
+  const files = e.target.files;
+  if (!files || !files.length) return;
+  try {
+    const count = await StudioBackend.registerLocalFiles(files, (done, total, name) => {
+      if (name) say(`Loading local assets (${done + 1}/${total}): ${name}`);
+    });
+    await refreshAssetStatus();
+    if (!count) {
+      say('No Tribes .vol, .zip, or .ted archives found in that folder.', true);
+    } else {
+      if (demo) await renderer3d.loadDemoAssets(demo, key, () => renderCurrentView());
+      say(`Loaded ${count} local Tribes archive${count === 1 ? '' : 's'} in browser memory.`);
+    }
+  } catch (err) { say(err.message, true); } finally { e.target.value = ''; }
+};
 
 async function openLaunchFiles() {
+  await StudioBackend.init();
+  if (StudioBackend.isWeb) {
+    document.body.classList.add('web-mode');
+    const heading = el('exportHeading');
+    if (heading) heading.textContent = 'Cut list';
+    await refreshAssetStatus();
+    say('Drop a Tribes .rec file (1.11, 1.40, or 1.41) to inspect and play in 3D — everything runs locally in your browser.');
+    return;
+  }
   await refreshAssetStatus();
   const headers = { 'X-Studio-Key': key };
   const response = await fetch('/api/opened', { headers });
