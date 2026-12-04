@@ -93,6 +93,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
         var actors = new List<SceneActor>();
         var activeActors = new Dictionary<TribesGhost, ActorTrack>();
         var activeStatics = new Dictionary<TribesGhost, SceneStatic>();
+        var persistedStatics = new Dictionary<(string Kind, string Shape, int X2, int Y2, int Z2), SceneStatic>();
         var allStatics = new List<SceneStatic>();
         var controls = new List<double[]>();
         var volumes = new List<string>();
@@ -112,14 +113,26 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
         var lastServerScores = new Dictionary<int, int>();
         var serverRiseMs = new Dictionary<int, uint>();
         int lastMissionResets = 0;
+        uint missionStartMs = 0;
         void SyncMissionReset()
         {
             if (stream.MissionResets == lastMissionResets) return;
             lastMissionResets = stream.MissionResets;
+            foreach (var ps in persistedStatics.Values) allStatics.Add(ps with { EndMs = time });
+            persistedStatics.Clear();
+            missionStartMs = time;
             lastTeamScores.Clear();
             lastServerScores.Clear();
             serverRiseMs.Clear();
         }
+        static bool IsDeployableShape(string shape) =>
+            !string.IsNullOrEmpty(shape) &&
+            (shape.Contains("remote", StringComparison.OrdinalIgnoreCase) ||
+             shape.Contains("camera", StringComparison.OrdinalIgnoreCase) ||
+             shape.Contains("sensor_small", StringComparison.OrdinalIgnoreCase) ||
+             shape.Contains("sensor_pulse", StringComparison.OrdinalIgnoreCase) ||
+             shape.Contains("jammer", StringComparison.OrdinalIgnoreCase) ||
+             shape.Contains("deploy", StringComparison.OrdinalIgnoreCase));
         var lastCapMs = -10000L;
         var recentDeaths = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
         // Each victim's latest Kill mark: a stock death message and a stats mod's KillTrak name the same kill.
@@ -1072,10 +1085,41 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                         : g.Class == "Item" ? "Item" : "Static";
                     string shape = isInterior ? (g.Name ?? "") : (stream.ShapeOf(g) ?? "");
                     string name = g.Name ?? (string.IsNullOrEmpty(shape) ? g.Class : shape);
-                    uint startMs = activeStatics.TryGetValue(g, out var prevS) ? prevS.StartMs : time;
-                    activeStatics[g] = new SceneStatic(g.Index, kind, name, shape, g.Team,
-                        (float)R2(g.X), (float)R2(g.Y), (float)R2(g.Z),
-                        (float)R3(g.RotX), (float)R3(g.RotY), (float)R3(g.RotZ), startMs, uint.MaxValue);
+                    if (g.Class is "Item" or "Moveable")
+                    {
+                        uint startMs = activeStatics.TryGetValue(g, out var prevS) ? prevS.StartMs : time;
+                        activeStatics[g] = new SceneStatic(g.Index, kind, name, shape, g.Team,
+                            (float)R2(g.X), (float)R2(g.Y), (float)R2(g.Z),
+                            (float)R3(g.RotX), (float)R3(g.RotY), (float)R3(g.RotZ), startMs, uint.MaxValue);
+                    }
+                    else
+                    {
+                        // Map fixtures (buildings, stations, generators, forcefields, base turrets/sensors) are
+                        // permanent for the mission even when they leave the recording player's network scope.
+                        // Deployables persist from first sight until destroyed (DamageState == 2) or mission reset.
+                        var skey = (kind, shape.ToLowerInvariant(), (int)MathF.Round(g.X * 2f), (int)MathF.Round(g.Y * 2f), (int)MathF.Round(g.Z * 2f));
+                        if (!isInterior && IsDeployableShape(shape))
+                        {
+                            if (g.DamageState == 2)
+                            {
+                                if (persistedStatics.Remove(skey, out var destroyed))
+                                    allStatics.Add(destroyed with { EndMs = time });
+                            }
+                            else
+                            {
+                                uint startMs = persistedStatics.TryGetValue(skey, out var prevD) ? prevD.StartMs : time;
+                                persistedStatics[skey] = new SceneStatic(g.Index, kind, name, shape, g.Team,
+                                    (float)R2(g.X), (float)R2(g.Y), (float)R2(g.Z),
+                                    (float)R3(g.RotX), (float)R3(g.RotY), (float)R3(g.RotZ), startMs, uint.MaxValue);
+                            }
+                        }
+                        else
+                        {
+                            persistedStatics[skey] = new SceneStatic(g.Index, kind, name, shape, g.Team,
+                                (float)R2(g.X), (float)R2(g.Y), (float)R2(g.Z),
+                                (float)R3(g.RotX), (float)R3(g.RotY), (float)R3(g.RotZ), missionStartMs, uint.MaxValue);
+                        }
+                    }
                 }
             }
             var removedStatics = new List<TribesGhost>();
@@ -1233,6 +1277,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
             ? new[] { (float)R2(minX), (float)R2(minY), (float)R2(minZ), (float)R2(maxX), (float)R2(maxY), (float)R2(maxZ) }
             : new[] { -100f, -100f, 0f, 100f, 100f, 50f };
         foreach (var s in activeStatics.Values) allStatics.Add(s with { EndMs = end });
+        foreach (var s in persistedStatics.Values) allStatics.Add(s with { EndMs = end });
         foreach (var arm in stream.Armors.Values)
             if (arm.JetSound >= 0 && stream.SoundNames.TryGetValue(arm.JetSound, out var jWav))
                 SoundFileId(jWav);

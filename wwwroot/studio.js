@@ -634,6 +634,11 @@ document.addEventListener('keydown', e => {
   }
   if (e.key === ' ' && !inFreeViewport) { e.preventDefault(); el('play').click(); return; }
   if (e.key.toLowerCase() === 'f' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); toggleFullscreen(); return; }
+  if (e.key.toLowerCase() === 'j' && !e.ctrlKey && !e.metaKey && !inFreeViewport) {
+    const os = renderer3d.lastCam?.outOfScope;
+    const jms = os ? (os.nextMs >= 0 ? os.nextMs : os.prevMs) : -1;
+    if (jms >= 0) { e.preventDefault(); seek(jms / 1000); return; }
+  }
   if (e.key.toLowerCase() === 'm' && !inFreeViewport) { e.preventDefault(); el('mute').click(); return; }
   if (e.key.toLowerCase() === 'h' && !inFreeViewport) { e.preventDefault(); renderer3d.showHud = !renderer3d.showHud; el('showHud').checked = renderer3d.showHud; renderCurrentView(); return; }
   if (e.key === '[' && !e.ctrlKey) { el('from').value = position.toFixed(2); return; }

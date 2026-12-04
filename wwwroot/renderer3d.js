@@ -901,6 +901,15 @@
       };
       target.addEventListener('pointerdown', e => {
         if (e.button !== 0) return;
+        const sr = this._scopeJumpRect;
+        if (sr && this._scopeJumpMs >= 0 && this.onSeek) {
+          const rect = target.getBoundingClientRect();
+          const x = e.clientX - rect.left, y = e.clientY - rect.top;
+          if (x >= sr.x && x <= sr.x + sr.w && y >= sr.y && y <= sr.y + sr.h) {
+            this.onSeek(this._scopeJumpMs / 1000);
+            return;
+          }
+        }
         target.setPointerCapture(e.pointerId);
         target.focus({ preventScroll: true });
         if (tryScrubAt(e.clientX, e.clientY)) { scrubTimeline = true; return; }
@@ -1427,9 +1436,47 @@
       this.gpu.fallbackLineCount = lines.length / 6;
     }
 
+    _nearestFocusSample(demo, ms) {
+      const actors = demo?.scene?.actors;
+      if (!actors || !actors.length) return null;
+      const byName = this.focusTarget && this.focusTarget.startsWith('name:');
+      const wantName = byName ? this.focusTarget.slice(5) : '';
+      let displayName = '';
+      let prev = null, next = null;
+      for (const a of actors) {
+        if (a.kind !== 'Player' || !a.samples || !a.samples.length) continue;
+        if (byName) {
+          if ((a.name || '').trim().toLowerCase() !== wantName) continue;
+        } else if (this.focusClient >= 0) {
+          if (a.clientId !== this.focusClient) continue;
+        } else continue;
+        if (!displayName && a.name) displayName = a.name;
+        const list = a.samples;
+        const idx = sampleIndexAt(list, ms);
+        for (let k = idx; k >= 0; k--) {
+          const s = list[k];
+          if (!((s[6] | 0) & 16)) {
+            if (!prev || s[0] > prev.ms) prev = { ms: s[0], x: s[1], y: s[2], z: s[3], yaw: s[4], pitch: s[5] };
+            break;
+          }
+        }
+        for (let k = Math.max(0, idx + 1); k < list.length; k++) {
+          const s = list[k];
+          if (s[0] > ms && !((s[6] | 0) & 16)) {
+            if (!next || s[0] < next.ms) next = { ms: s[0], x: s[1], y: s[2], z: s[3], yaw: s[4], pitch: s[5] };
+            break;
+          }
+        }
+      }
+      if (!prev && !next) return null;
+      return { name: displayName || wantName || ('Player ' + this.focusClient), prev, next };
+    }
+
     _resolveCamera(demo, ms, players, vehicles, ctrl) {
       let focus = null;
       let focusVeh = null;
+      const mode = this.mode;
+      const explicitFocus = mode !== 'recorded' && ((this.focusTarget && this.focusTarget.startsWith('name:')) || this.focusClient >= 0);
       if (this.focusTarget && this.focusTarget.startsWith('name:')) {
         const want = this.focusTarget.slice(5);
         focus = players.find(p => (p.name || '').trim().toLowerCase() === want && !p.dead)
@@ -1437,7 +1484,7 @@
       } else if (this.focusClient >= 0) {
         focus = players.find(p => p.clientId === this.focusClient && !p.dead) || players.find(p => p.clientId === this.focusClient) || null;
       }
-      if (!focus && ctrl) {
+      if (!focus && !explicitFocus && ctrl) {
         if (ctrl.kind === 0) focus = players.find(p => p.ghost === ctrl.ghost) || null;
         else if (ctrl.kind === 2) {
           focusVeh = vehicles.find(v => v.ghost === ctrl.ghost) || {
@@ -1448,12 +1495,29 @@
         }
         else if (ctrl.targetGhost >= 0) focus = players.find(p => p.ghost === ctrl.targetGhost) || null;
       }
-      if (!focus && !focusVeh && players.length) focus = players.find(p => !p.dead) || players[0];
+      if (!focus && !focusVeh && !explicitFocus && players.length) focus = players.find(p => !p.dead) || players[0];
 
-      const mode = this.mode;
       let cam = null;
       if (mode === 'free') {
         cam = { pos: this.freeCam.pos.slice(), yaw: this.freeCam.yaw, pitch: this.freeCam.pitch, hideGhost: -1, vehicleGhost: -1, firstPerson: false, label: 'Free Cam', focus: null };
+      } else if (explicitFocus && !focus && !focusVeh && (mode === 'first' || mode === 'third' || mode === 'overview')) {
+        // Focused player is currently outside the recording client's network visibility scope.
+        // Hold near their last/next known spot instead of snapping back to the recorder's POV.
+        const info = this._nearestFocusSample(demo, ms);
+        const anchor = info ? (info.prev || info.next) : null;
+        if (anchor) {
+          const yaw = anchor.yaw + (mode === 'overview' ? this.overview.yaw : this.chaseYawOffset);
+          const pitch = mode === 'overview' ? this.overview.pitch : clamp(this.chasePitchOffset - 0.12, -1.35, 0.5);
+          const dist = mode === 'overview' ? this.overview.distance : Math.max(8, this.chaseDistance);
+          const b = cameraBasis(yaw, pitch);
+          const pos = sub([anchor.x, anchor.y, anchor.z + 2.2], mul(b.forward, dist));
+          cam = {
+            pos, yaw, pitch, hideGhost: -1, vehicleGhost: -1, firstPerson: false, isRecorderPov: false,
+            label: `${info.name} (out of scope)`,
+            focus: null,
+            outOfScope: { name: info.name, prevMs: info.prev ? info.prev.ms : -1, nextMs: info.next ? info.next.ms : -1 }
+          };
+        }
       } else if (mode === 'recorded' && ctrl) {
         if (ctrl.kind === 0) {
           const self = players.find(p => p.ghost === ctrl.ghost);
@@ -1946,6 +2010,8 @@
 
     _drawHudOverlay(hctx, cssW, cssH, demo, timeSec, ms, cam, basis, sx, sy, hud, livePlayers, scene, isExport) {
       this._timelineRect = null;
+      this._scopeJumpRect = null;
+      this._scopeJumpMs = -1;
       const project = pt => {
         const d = sub(pt, cam.pos);
         const z = dot(d, basis.forward);
@@ -2032,7 +2098,7 @@
 
       // 1. healthHud (0,0) and jetPackHud (0,35): hudtrans bezel, HH/HJ icon, 85 px clipped fill between end caps.
       // Only show the recorder's own health/energy bars when viewing the recorder (or overview/free cam).
-      const showRecHud = !!(hud && (cam.isRecorderPov || !cam.focus));
+      const showRecHud = !!(hud && (cam.isRecorderPov || (!cam.focus && !cam.outOfScope)));
       if (showRecHud) {
         const border = spr('hudtrans');
         const bar = (oy, flip, icon, iconY, clipY, frac, endImg, fillCss) => {
@@ -2210,6 +2276,49 @@
         }
       }
       hctx.restore();
+
+      // Out-of-scope notice when focusing a player currently outside the recorder's network visibility radius
+      if (cam.outOfScope && !isExport) {
+        const os = cam.outOfScope;
+        const jumpMs = os.nextMs >= 0 ? os.nextMs : os.prevMs;
+        const fmtT = t => {
+          const s = Math.max(0, t / 1000);
+          return `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, '0')}`;
+        };
+        const line1 = `${os.name} is out of recorder's network scope here`;
+        const line2 = jumpMs >= 0
+          ? `Click here or press J to jump to ${os.nextMs >= 0 ? 'next in view' : 'last seen'} (${fmtT(jumpMs)})`
+          : 'Not recorded at any other timestamp in this demo';
+        hctx.save();
+        hctx.font = 'bold 13px "Segoe UI", sans-serif';
+        const w1 = hctx.measureText(line1).width;
+        hctx.font = '12px "Segoe UI", sans-serif';
+        const w2 = hctx.measureText(line2).width;
+        const bw = Math.min(cssW - 24, Math.max(w1, w2) + 28);
+        const bh = 46;
+        const bx = Math.round((cssW - bw) * 0.5);
+        const by = Math.max(12, cssH - bh - 16);
+        hctx.fillStyle = 'rgba(12, 18, 20, 0.86)';
+        hctx.strokeStyle = 'rgba(131, 200, 175, 0.72)';
+        hctx.lineWidth = 1;
+        hctx.beginPath();
+        hctx.roundRect ? hctx.roundRect(bx, by, bw, bh, 6) : hctx.rect(bx, by, bw, bh);
+        hctx.fill();
+        hctx.stroke();
+        hctx.textAlign = 'center';
+        hctx.textBaseline = 'top';
+        hctx.font = 'bold 13px "Segoe UI", sans-serif';
+        hctx.fillStyle = '#f0f8f4';
+        hctx.fillText(line1, bx + bw * 0.5, by + 7);
+        hctx.font = '12px "Segoe UI", sans-serif';
+        hctx.fillStyle = jumpMs >= 0 ? '#92e8c8' : '#b7c9c3';
+        hctx.fillText(line2, bx + bw * 0.5, by + 25);
+        hctx.restore();
+        if (jumpMs >= 0) {
+          this._scopeJumpRect = { x: bx, y: by, w: bw, h: bh };
+          this._scopeJumpMs = jumpMs;
+        }
+      }
 
       // Subtle loading indicator only while initial Tribes archives are still streaming in
       if (this.assetStats.loading && !isExport) {
