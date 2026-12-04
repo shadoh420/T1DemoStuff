@@ -68,4 +68,4 @@ The command writes JSON to standard output. The index contains milliseconds, eve
 
 ## License
 
-See [LICENSE](LICENSE) for the MIT license. See [THIRD-PARTY.md](THIRD-PARTY.md) for the decoder notice. Supply your own game installation and recordings.
+See [LICENSE](LICENSE) for the GNU General Public License version 3. See [THIRD-PARTY.md](THIRD-PARTY.md) for the decoder notice. Supply your own game installation and recordings.
