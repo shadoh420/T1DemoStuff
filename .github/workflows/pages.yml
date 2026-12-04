@@ -26,8 +26,11 @@ jobs:
         with:
           dotnet-version: '9.0.x'
 
-      - name: Publish WebAssembly backend
-        run: dotnet publish Wasm/T1DemoStudio.Wasm.csproj -c Release -o dist/wasm
+      - name: Install WASM AOT workload
+        run: dotnet workload install wasm-tools
+
+      - name: Publish WebAssembly backend (AOT)
+        run: dotnet publish Wasm/T1DemoStudio.Wasm.csproj -c Release -p:RunAOTCompilation=true -o dist/wasm
 
       - name: Assemble static site
         run: |

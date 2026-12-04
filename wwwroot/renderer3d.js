@@ -1068,8 +1068,8 @@
     }
 
     _drainTexQueue() {
-      // Keep max 4 concurrent asset fetches so 2 Chromium HTTP/1.1 slots stay free for exports & UI APIs
-      while (this._texInFlight < 4 && this._texQueue.length) {
+      const limit = global.StudioBackend?.isWeb ? 6 : 4;
+      while (this._texInFlight < limit && this._texQueue.length) {
         const job = this._texQueue.shift();
         if (job.token !== this._loadToken) continue;
         this._texInFlight++;
@@ -1078,6 +1078,46 @@
           this._drainTexQueue();
         });
       }
+    }
+
+    _decodeBitmap(payload) {
+      if (!payload) return Promise.resolve(null);
+      if (payload.kind === 'rgba') {
+        const clamped = new Uint8ClampedArray(payload.data.buffer, payload.data.byteOffset, payload.data.byteLength);
+        return createImageBitmap(new ImageData(clamped, payload.width, payload.height));
+      }
+      const blob = payload.kind === 'png' ? payload.blob : payload;
+      return blob ? createImageBitmap(blob) : Promise.resolve(null);
+    }
+
+    _uploadGlTexture(source, bw, bh, isRawRgba, clampEdges) {
+      const gl = this.gpu.gl;
+      const tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      if (isRawRgba) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, bw, bh, 0, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      }
+      if (isPow2(bw) && isPow2(bh)) {
+        const wrap = clampEdges ? gl.CLAMP_TO_EDGE : gl.REPEAT;
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.generateMipmap(gl.TEXTURE_2D);
+        if (this.gpu.anisoExt) {
+          const maxA = gl.getParameter(this.gpu.anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT);
+          gl.texParameterf(gl.TEXTURE_2D, this.gpu.anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, maxA));
+        }
+      } else {
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      }
+      return tex;
     }
 
     _queueTexture(texName, skin, apiKey, token, onReady, clampEdges = false) {
@@ -1095,39 +1135,28 @@
             : (() => {
                 const q = new URLSearchParams({ session: sessionKey, path: texName });
                 if (normSkin) q.set('skin', normSkin);
-                return fetch('/api/assets/texture?' + q, { headers: { 'X-Studio-Key': apiKey } }).then(r => r.ok ? r.blob() : null);
+                return fetch('/api/assets/texture?' + q, { headers: { 'X-Studio-Key': apiKey } })
+                  .then(r => r.ok ? r.blob() : null)
+                  .then(blob => blob ? { kind: 'png', blob } : null);
               })();
           return loadTex
-            .then(blob => blob ? createImageBitmap(blob) : null)
-            .then(bmp => {
-              if (!bmp || token !== this._loadToken || !this.gpu) { try { bmp?.close(); } catch {} return; }
-              const gl = this.gpu.gl;
-              const bw = bmp.width, bh = bmp.height;
-              const tex = gl.createTexture();
-              gl.bindTexture(gl.TEXTURE_2D, tex);
-              gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
-              bmp.close();
-              if (isPow2(bw) && isPow2(bh)) {
-                const wrap = clampEdges ? gl.CLAMP_TO_EDGE : gl.REPEAT;
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-                gl.generateMipmap(gl.TEXTURE_2D);
-                if (this.gpu.anisoExt) {
-                  const maxA = gl.getParameter(this.gpu.anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT);
-                  gl.texParameterf(gl.TEXTURE_2D, this.gpu.anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, maxA));
-                }
-              } else {
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            .then(payload => {
+              if (!payload || token !== this._loadToken || !this.gpu) return;
+              if (payload.kind === 'rgba') {
+                const tex = this._uploadGlTexture(payload.data, payload.width, payload.height, true, clampEdges);
+                this._textures.set(cacheKey, tex);
+                this.assetStats.textures = this._textures.size;
+                if (onReady) onReady();
+                return;
               }
-              this._textures.set(cacheKey, tex);
-              this.assetStats.textures = this._textures.size;
-              if (onReady) onReady();
+              return this._decodeBitmap(payload).then(bmp => {
+                if (!bmp || token !== this._loadToken || !this.gpu) { try { bmp?.close(); } catch {} return; }
+                const tex = this._uploadGlTexture(bmp, bmp.width, bmp.height, false, clampEdges);
+                bmp.close();
+                this._textures.set(cacheKey, tex);
+                this.assetStats.textures = this._textures.size;
+                if (onReady) onReady();
+              });
             })
             .catch(() => {})
             .finally(() => this._pendingTextures.delete(cacheKey));
@@ -1178,7 +1207,7 @@
                   ? global.StudioBackend.loadTexture(sk, bmpName, '')
                   : fetch('/api/assets/texture?' + new URLSearchParams({ session: sk, path: bmpName }), { headers: { 'X-Studio-Key': apiKey } }).then(r => r.ok ? r.blob() : null);
                 return loadTex
-                  .then(blob => blob ? createImageBitmap(blob) : null)
+                  .then(payload => this._decodeBitmap(payload))
                   .then(bmp => bmp && hKey.startsWith('flag') ? keyBlack(bmp) : bmp)
                   .then(bmp => {
                     if (!bmp || token !== this._loadToken) { try { bmp?.close(); } catch {} return; }
@@ -1201,7 +1230,7 @@
                 ? global.StudioBackend.loadTexture(sk, fName + '.000.png', '')
                 : fetch('/api/assets/texture?' + new URLSearchParams({ session: sk, path: fName + '.000.png' }), { headers: { 'X-Studio-Key': apiKey } }).then(r => r.ok ? r.blob() : null);
               return loadTex
-                .then(blob => blob ? createImageBitmap(blob) : null)
+                .then(payload => this._decodeBitmap(payload))
                 .then(img => {
                   if (!img || token !== this._loadToken) { try { img?.close(); } catch {} return; }
                   this._hudFonts.set(fName.toLowerCase(), { ...meta, img });
@@ -1214,6 +1243,7 @@
 
         // 1. Load terrain + its textures FIRST so the ground is crisp immediately
         if (sc.terrain?.ted) {
+          if (onProgress) onProgress({ stage: 'terrain', detail: 'Building terrain…', pct: 76 });
           try {
             let buf;
             if (global.StudioBackend) {
@@ -1270,6 +1300,16 @@
         for (const ps of sc.packShapes || []) if (ps) shapePaths.add(ps);
         for (const es of sc.effectShapes || []) if (es) shapePaths.add(es);
 
+        const totalModels = interiorPaths.size + shapePaths.size;
+        let doneModels = 0;
+        const reportModel = () => {
+          doneModels++;
+          if (onProgress && totalModels > 0) {
+            const pct = Math.round(80 + (doneModels / totalModels) * 12);
+            onProgress({ stage: 'models', detail: `Loading buildings & models (${doneModels}/${totalModels})…`, pct });
+          }
+        };
+
         for (const dis of interiorPaths) {
           tasks.push((async () => {
             let buf;
@@ -1288,7 +1328,7 @@
             this.assetStats.interiors = [...this._interiors.values()].filter(Boolean).length;
             for (const b of uploaded) this._queueTexture(b.texName, '', apiKey, token, onUpdate);
             if (onUpdate) onUpdate();
-          })().catch(() => this._interiors.set(dis.toLowerCase(), null)));
+          })().catch(() => this._interiors.set(dis.toLowerCase(), null)).finally(reportModel));
         }
 
         for (const dts of shapePaths) {
@@ -1318,7 +1358,7 @@
               }
             }
             if (onUpdate) onUpdate();
-          })().catch(() => this._shapes.set(dts.toLowerCase(), null)));
+          })().catch(() => this._shapes.set(dts.toLowerCase(), null)).finally(reportModel));
         }
 
         await Promise.all(tasks);
@@ -1326,9 +1366,16 @@
         for (const list of Object.values(this._effectManifest)) {
           for (const texName of list || []) this._queueTexture(texName, '', apiKey, token, onUpdate);
         }
+        const totalPendingStart = Math.max(1, this._pendingTextures.size + this._textures.size);
         const deadline = performance.now() + 8000;
         while (this._pendingTextures.size > 0 && token === this._loadToken && performance.now() < deadline) {
-          await new Promise(r => setTimeout(r, 40));
+          if (onProgress) {
+            const doneTex = this._textures.size;
+            const totTex = Math.max(totalPendingStart, doneTex + this._pendingTextures.size);
+            const pct = Math.round(92 + Math.min(1, doneTex / Math.max(1, totTex)) * 8);
+            onProgress({ stage: 'textures', detail: `Streaming textures (${doneTex}/${totTex})…`, pct });
+          }
+          await new Promise(r => setTimeout(r, 60));
         }
         if (token === this._loadToken) {
           this.assetStats.loading = false;

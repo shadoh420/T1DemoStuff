@@ -61,6 +61,9 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
 
     public sealed class TribesMountIdentity
     {
+        private readonly byte[] _sourceBytes;
+        private string _sourceSha256;
+
         internal TribesMountIdentity(
             string mountId,
             int ordinal,
@@ -74,7 +77,22 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
             Kind = kind;
             ResourceCount = resourceCount;
             SourceByteLength = sourceByteLength;
-            SourceSha256 = sourceSha256;
+            _sourceSha256 = sourceSha256;
+        }
+
+        internal TribesMountIdentity(
+            string mountId,
+            int ordinal,
+            TribesMountKind kind,
+            int resourceCount,
+            byte[] sourceBytes)
+        {
+            MountId = mountId;
+            Ordinal = ordinal;
+            Kind = kind;
+            ResourceCount = resourceCount;
+            SourceByteLength = sourceBytes.LongLength;
+            _sourceBytes = sourceBytes;
         }
 
         public string MountId { get; }
@@ -82,12 +100,14 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
         public TribesMountKind Kind { get; }
         public int ResourceCount { get; }
         public long SourceByteLength { get; }
-        public string SourceSha256 { get; }
+        public string SourceSha256 =>
+            _sourceSha256 ??= TribesHash.Compute(_sourceBytes);
     }
 
     public sealed class TribesSelectedResource
     {
         private readonly byte[] _bytes;
+        private string _sha256;
 
         public TribesSelectedResource(
             string mountId,
@@ -112,14 +132,13 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
             MountOrdinal = mountOrdinal;
             LogicalPath = canonical;
             _bytes = (byte[])bytes.Clone();
-            Sha256 = TribesHash.Compute(_bytes);
         }
 
         public string MountId { get; }
         public int MountOrdinal { get; }
         public string LogicalPath { get; }
         public long ByteLength => _bytes.LongLength;
-        public string Sha256 { get; }
+        public string Sha256 => _sha256 ??= TribesHash.Compute(_bytes);
         public byte[] ToArray() => (byte[])_bytes.Clone();
     }
 
@@ -139,16 +158,18 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
             new Dictionary<string, TribesSelectedResource>(StringComparer.Ordinal);
         private long _cachedResourceBytes;
 
+        private string _catalogSha256;
+
         private TribesResourceCatalog(List<FrozenMount> mounts)
         {
             _mounts = mounts;
             Mounts = new ReadOnlyCollection<TribesMountIdentity>(
                 mounts.Select(mount => mount.Identity).ToArray());
-            CatalogSha256 = ComputeCatalogHash(Mounts);
         }
 
         public IReadOnlyList<TribesMountIdentity> Mounts { get; }
-        public string CatalogSha256 { get; }
+        public string CatalogSha256 =>
+            _catalogSha256 ??= ComputeCatalogHash(Mounts);
         public bool IsDisposed => _mounts == null;
 
         public static bool TryBuild(
@@ -362,7 +383,12 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
             {
                 _readCache.Clear();
                 _cachedResourceBytes = 0;
-                _mounts = null;
+                if (_mounts != null)
+                {
+                    foreach (FrozenMount mount in _mounts)
+                        mount.Dispose();
+                    _mounts = null;
+                }
             }
         }
 
@@ -425,6 +451,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
             string canonicalPath,
             out byte[] bytes,
             out TribesDiagnostic diagnostic);
+        internal virtual void Dispose() { }
 
         internal static bool TryCreate(
             TribesMountDefinition definition,
@@ -712,24 +739,36 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
         {
             internal int Index;
             internal long Length;
-            internal string Sha256;
         }
 
-        private readonly byte[] _archiveBytes;
+        private readonly object _zipGate = new object();
+        private readonly MemoryStream _stream;
+        private readonly ZipArchive _archive;
         private readonly Dictionary<string, Entry> _entries;
 
         private FrozenZipMount(
             TribesMountIdentity identity,
-            byte[] archiveBytes,
+            MemoryStream stream,
+            ZipArchive archive,
             Dictionary<string, Entry> entries) : base(identity)
         {
-            _archiveBytes = archiveBytes;
+            _stream = stream;
+            _archive = archive;
             _entries = entries;
         }
 
         internal override bool Contains(string canonicalPath) =>
             _entries.ContainsKey(canonicalPath);
         internal override IEnumerable<string> Paths => _entries.Keys;
+
+        internal override void Dispose()
+        {
+            lock (_zipGate)
+            {
+                _archive.Dispose();
+                _stream.Dispose();
+            }
+        }
 
         internal override bool TryRead(
             string canonicalPath,
@@ -744,25 +783,26 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
                     canonicalPath);
             try
             {
-                using (var stream = new MemoryStream(_archiveBytes, false))
-                using (var archive = new ZipArchive(stream, ZipArchiveMode.Read, false))
-                using (Stream entry = archive.Entries[indexed.Index].Open())
-                using (var output = new MemoryStream())
+                lock (_zipGate)
                 {
-                    CopyBounded(entry, output,
-                        TribesReadLimits.DefaultMaximumInputBytes);
-                    bytes = output.ToArray();
+                    using (Stream entry = _archive.Entries[indexed.Index].Open())
+                    using (var output = new MemoryStream(
+                        indexed.Length > 0 && indexed.Length <= int.MaxValue ? (int)indexed.Length : 0))
+                    {
+                        CopyBounded(entry, output,
+                            TribesReadLimits.DefaultMaximumInputBytes);
+                        bytes = output.ToArray();
+                    }
                 }
-                if (bytes.LongLength != indexed.Length ||
-                    !string.Equals(TribesHash.Compute(bytes), indexed.Sha256,
-                        StringComparison.Ordinal))
+                if (bytes.LongLength != indexed.Length)
                     throw new InvalidDataException("entry identity mismatch");
                 diagnostic = new TribesDiagnostic(TribesDiagnosticCode.None);
                 return true;
             }
             catch (Exception exception) when (
                 exception is InvalidDataException || exception is IOException ||
-                exception is NotSupportedException || exception is OverflowException)
+                exception is NotSupportedException || exception is OverflowException ||
+                exception is ObjectDisposedException)
             {
                 return TribesResourceCatalog.Fail(
                     TribesDiagnosticCode.ResourceReadFailed, "zipEntry",
@@ -788,71 +828,81 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
                     TribesDiagnosticCode.ArchiveInvalid, "magic",
                     "ZIP magic independent of extension", "mismatch",
                     out diagnostic);
+            MemoryStream stream = null;
+            ZipArchive archive = null;
             try
             {
                 var index = new Dictionary<string, Entry>(StringComparer.Ordinal);
                 long declared = 0;
-                using (var stream = new MemoryStream(bytes, false))
-                using (var archive = new ZipArchive(stream, ZipArchiveMode.Read, false))
+                long maximumBytes = Math.Min(limits.MaximumInputBytes,
+                    TribesResourceCatalog.MaximumAggregateSourceBytes);
+                stream = new MemoryStream(bytes, false);
+                archive = new ZipArchive(stream, ZipArchiveMode.Read, false);
+                if (archive.Entries.Count > TribesResourceCatalog.MaximumArchiveEntries)
                 {
-                    if (archive.Entries.Count > TribesResourceCatalog.MaximumArchiveEntries)
-                        return TribesResourceCatalog.Fail(
-                            TribesDiagnosticCode.IndexedFileLimitExceeded,
-                            "zipEntries", "bounded entry count",
-                            archive.Entries.Count.ToString(
-                                CultureInfo.InvariantCulture), out diagnostic);
-                    for (int entryIndex = 0;
-                        entryIndex < archive.Entries.Count; entryIndex++)
+                    archive.Dispose();
+                    stream.Dispose();
+                    return TribesResourceCatalog.Fail(
+                        TribesDiagnosticCode.IndexedFileLimitExceeded,
+                        "zipEntries", "bounded entry count",
+                        archive.Entries.Count.ToString(
+                            CultureInfo.InvariantCulture), out diagnostic);
+                }
+                for (int entryIndex = 0;
+                    entryIndex < archive.Entries.Count; entryIndex++)
+                {
+                    ZipArchiveEntry entry = archive.Entries[entryIndex];
+                    if (string.IsNullOrEmpty(entry.Name))
                     {
-                        ZipArchiveEntry entry = archive.Entries[entryIndex];
-                        if (string.IsNullOrEmpty(entry.Name))
+                        string directoryName = entry.FullName.TrimEnd('/', '\\');
+                        if (directoryName.Length == 0 ||
+                            !TribesResourcePath.TryCanonicalize(
+                                directoryName, out _, out diagnostic))
                         {
-                            string directoryName = entry.FullName.TrimEnd('/', '\\');
-                            if (directoryName.Length == 0 ||
-                                !TribesResourcePath.TryCanonicalize(
-                                    directoryName, out _, out diagnostic))
-                                return false;
-                            continue;
-                        }
-                        if (!TribesResourcePath.TryCanonicalize(
-                            entry.FullName, out string canonical, out diagnostic))
+                            archive.Dispose();
+                            stream.Dispose();
                             return false;
-                        if (index.ContainsKey(canonical))
-                            return TribesResourceCatalog.Fail(
-                                TribesDiagnosticCode.CanonicalPathCollision,
-                                "zipEntry", "case-insensitive unique path",
-                                canonical, out diagnostic, canonical);
-                        declared = checked(declared + entry.Length);
-                        long maximumBytes = Math.Min(limits.MaximumInputBytes,
-                            TribesResourceCatalog.MaximumAggregateSourceBytes);
-                        if (entry.Length > maximumBytes ||
-                            declared > maximumBytes)
-                            return TribesResourceCatalog.Fail(
-                                TribesDiagnosticCode.AggregateByteLimitExceeded,
-                                "zipDeclaredBytes", "bounded declared bytes",
-                                declared.ToString(CultureInfo.InvariantCulture),
-                                out diagnostic, canonical);
-                        byte[] expanded;
-                        using (Stream input = entry.Open())
-                        using (var output = new MemoryStream())
-                        {
-                            CopyBounded(input, output, limits.MaximumInputBytes);
-                            expanded = output.ToArray();
                         }
-                        if (expanded.LongLength != entry.Length)
-                            throw new InvalidDataException();
-                        index.Add(canonical, new Entry
-                        {
-                            Index = entryIndex,
-                            Length = expanded.LongLength,
-                            Sha256 = TribesHash.Compute(expanded),
-                        });
+                        continue;
                     }
+                    if (!TribesResourcePath.TryCanonicalize(
+                        entry.FullName, out string canonical, out diagnostic))
+                    {
+                        archive.Dispose();
+                        stream.Dispose();
+                        return false;
+                    }
+                    if (index.ContainsKey(canonical))
+                    {
+                        archive.Dispose();
+                        stream.Dispose();
+                        return TribesResourceCatalog.Fail(
+                            TribesDiagnosticCode.CanonicalPathCollision,
+                            "zipEntry", "case-insensitive unique path",
+                            canonical, out diagnostic, canonical);
+                    }
+                    declared = checked(declared + entry.Length);
+                    if (entry.Length > maximumBytes ||
+                        declared > maximumBytes)
+                    {
+                        archive.Dispose();
+                        stream.Dispose();
+                        return TribesResourceCatalog.Fail(
+                            TribesDiagnosticCode.AggregateByteLimitExceeded,
+                            "zipDeclaredBytes", "bounded declared bytes",
+                            declared.ToString(CultureInfo.InvariantCulture),
+                            out diagnostic, canonical);
+                    }
+                    index.Add(canonical, new Entry
+                    {
+                        Index = entryIndex,
+                        Length = entry.Length,
+                    });
                 }
                 mount = new FrozenZipMount(new TribesMountIdentity(
                     definition.MountId, definition.Ordinal, definition.Kind,
-                    index.Count, bytes.LongLength, TribesHash.Compute(bytes)),
-                    bytes, index);
+                    index.Count, bytes),
+                    stream, archive, index);
                 diagnostic = new TribesDiagnostic(TribesDiagnosticCode.None);
                 return true;
             }
@@ -860,6 +910,8 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
                 exception is InvalidDataException || exception is IOException ||
                 exception is NotSupportedException || exception is OverflowException)
             {
+                archive?.Dispose();
+                stream?.Dispose();
                 return TribesResourceCatalog.Fail(
                     TribesDiagnosticCode.ArchiveInvalid, "zipArchive",
                     "bounded valid ZIP", "invalid", out diagnostic);
@@ -1052,7 +1104,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
 
                 mount = new FrozenPvolMount(new TribesMountIdentity(
                     definition.MountId, definition.Ordinal, definition.Kind,
-                    entries.Count, bytes.LongLength, TribesHash.Compute(bytes)),
+                    entries.Count, bytes),
                     bytes, entries, limits);
                 diagnostic = new TribesDiagnostic(TribesDiagnosticCode.None);
                 return true;

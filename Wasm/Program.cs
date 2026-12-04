@@ -85,7 +85,7 @@ internal static partial class WasmStudioApi
 
     [JSExport]
     internal static byte[] BuildTexture(string sessionKey, string path, string skin) =>
-        Assets.BuildTexturePng(sessionKey, path, skin);
+        Assets.BuildTextureRaw(sessionKey, path, skin);
 
     [JSExport]
     internal static byte[] ReadAudio(string name) =>

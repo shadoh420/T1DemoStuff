@@ -15,6 +15,25 @@ function say(message, error = false) {
   el('status').textContent = message;
   el('status').classList.toggle('error', error);
 }
+function setLoading(text, pct = null) {
+  const banner = el('loadingBanner');
+  if (!banner) return;
+  if (!text) { banner.hidden = true; return; }
+  banner.hidden = false;
+  el('loadingText').textContent = text;
+  if (pct !== null && Number.isFinite(pct)) {
+    el('loadingFill').style.width = Math.max(4, Math.min(100, Math.round(pct))) + '%';
+  }
+}
+let renderQueued = false;
+function scheduleRender() {
+  if (renderQueued) return;
+  renderQueued = true;
+  requestAnimationFrame(() => {
+    renderQueued = false;
+    renderCurrentView();
+  });
+}
 function clock(t) {
   return Math.floor(t / 60) + ':' + (t % 60).toFixed(1).padStart(4, '0');
 }
@@ -63,26 +82,40 @@ function importFiles(files) {
   pending = pending.then(async () => {
     if (archives.length) {
       say('Loading ' + archives.length + ' local archive' + (archives.length === 1 ? '' : 's') + '…');
+      setLoading('Loading local Tribes archives…', 10);
       const count = await StudioBackend.registerLocalFiles(archives, (done, total, name) => {
-        if (name) say(`Loading local assets (${done + 1}/${total}): ${name}`);
+        if (name) {
+          const msg = `Loading local assets (${done + 1}/${total}): ${name}`;
+          say(msg);
+          setLoading(msg, Math.round(((done + 1) / Math.max(1, total)) * 95));
+        }
       });
+      setLoading(null);
       await refreshAssetStatus();
       if (count && demo && !recs.length) {
-        await renderer3d.loadDemoAssets(demo, key, () => renderCurrentView());
+        await renderer3d.loadDemoAssets(demo, key, () => scheduleRender(), p => {
+          if (p?.detail) setLoading(p.detail, p.pct);
+        });
+        setLoading(null);
       }
       if (count && !recs.length) say(`Loaded ${count} local Tribes archive${count === 1 ? '' : 's'} in browser memory.`);
     }
     if (!recs.length) return;
     let failed = 0;
-    for (const file of recs) {
+    for (let idx = 0; idx < recs.length; idx++) {
+      const file = recs[idx];
       el('importStatus').textContent = 'Reading ' + file.name;
+      setLoading(`Reading ${file.name}…`, Math.round((idx / recs.length) * 40 + 10));
       try {
-        const data = await StudioBackend.indexRecording(file);
+        const data = await StudioBackend.indexRecording(file, p => {
+          if (p?.detail) setLoading(p.detail, p.pct);
+        });
         const item = { ...data, file, offset: 0, start: 0, end: data.duration / 1000, at: 0 };
         library.push(item);
         if (!demo) select(item);
       } catch (e) { ++failed; say(file.name + ': ' + e.message, true); }
     }
+    if (!demo || !renderer3d.assetStats.loading) setLoading(null);
     list(); el('importStatus').textContent = library.length + ' loaded' + (failed ? ' · ' + failed + ' failed' : '');
   });
 }
@@ -188,10 +221,14 @@ function select(item) {
   if (item.url) el('exportSource').value = 'video'; else el('exportSource').value = '3d';
   mediaView(); seek(item.at); list(); drawTimelineTicks(item);
   if (has3d) {
-    renderer3d.loadDemoAssets(item, key, () => { if (demo === item) renderCurrentView(); }, (done, total, fileName) => {
-      if (demo === item && total > 0 && done < total) say(`Downloading Tribes assets (${done + 1}/${total}): ${fileName}`);
+    setLoading('Preparing 3D map assets…', 10);
+    renderer3d.loadDemoAssets(item, key, () => { if (demo === item) scheduleRender(); }, p => {
+      if (demo !== item || !p?.detail) return;
+      setLoading(p.detail, p.pct);
+      say(p.detail);
     }).then(() => {
       if (demo !== item) return;
+      setLoading(null);
       if (renderer3d.assetStats.missingTerrain) {
         const miss = renderer3d.assetStats.missingTerrain;
         say(`Map terrain "${miss}" was not found in the loaded archives. ${StudioBackend.isWeb ? 'Drop ' + miss + ' (and its .zip/.vol) onto the page or click Assets to load a local folder.' : 'Point Tribes assets to the folder containing ' + miss + '.'}`, true);
@@ -199,6 +236,8 @@ function select(item) {
         say('Switch cameras (1–6) or select an event to inspect.');
       }
     });
+  } else {
+    setLoading(null);
   }
   say(item.warning || (has3d ? (StudioBackend.isWeb ? 'Loading 3D map assets… Switch cameras (1–6) or select an event.' : 'Switch cameras (1–6) or select an event to mark & export a clip.') : item.route.length ? 'Select an event to mark a clip.' : 'No player positions in this recording.' + (StudioBackend.isWeb ? '' : ' Use Play in Tribes for the game view.')), !!item.warning);
 }
@@ -772,17 +811,28 @@ el('tribesFiles').onchange = async e => {
   const files = e.target.files;
   if (!files || !files.length) return;
   try {
+    setLoading('Loading local Tribes archives…', 10);
     const count = await StudioBackend.registerLocalFiles(files, (done, total, name) => {
-      if (name) say(`Loading local assets (${done + 1}/${total}): ${name}`);
+      if (name) {
+        const msg = `Loading local assets (${done + 1}/${total}): ${name}`;
+        say(msg);
+        setLoading(msg, Math.round(((done + 1) / Math.max(1, total)) * 95));
+      }
     });
+    setLoading(null);
     await refreshAssetStatus();
     if (!count) {
       say('No Tribes .vol, .zip, or .ted archives found in that folder.', true);
     } else {
-      if (demo) await renderer3d.loadDemoAssets(demo, key, () => renderCurrentView());
+      if (demo) {
+        await renderer3d.loadDemoAssets(demo, key, () => scheduleRender(), p => {
+          if (p?.detail) setLoading(p.detail, p.pct);
+        });
+        setLoading(null);
+      }
       say(`Loaded ${count} local Tribes archive${count === 1 ? '' : 's'} in browser memory.`);
     }
-  } catch (err) { say(err.message, true); } finally { e.target.value = ''; }
+  } catch (err) { setLoading(null); say(err.message, true); } finally { e.target.value = ''; }
 };
 
 async function openLaunchFiles() {

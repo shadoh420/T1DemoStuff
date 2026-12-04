@@ -63,6 +63,13 @@
         <canvas id="overlay3d" width="960" height="540" aria-label="3D replay HUD and camera controls"></canvas>
         <canvas id="route" width="960" height="460" aria-label="Recorded player route" hidden></canvas>
         <video id="video" playsinline hidden></video>
+        <div class="loading-banner" id="loadingBanner" hidden>
+          <span class="spinner" aria-hidden="true"></span>
+          <div class="loading-body">
+            <div id="loadingText">Loading…</div>
+            <div class="loading-track"><div id="loadingFill"></div></div>
+          </div>
+        </div>
         <div class="fs-bar" id="fsBar">
           <button id="fsPlay" title="Play or pause (Space)">Play</button>
           <button id="fsBack" title="Back 5 seconds (Left)">−5 s</button>

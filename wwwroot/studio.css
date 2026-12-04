@@ -29,6 +29,14 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 #overlay3d { cursor: grab; outline: none; }
 #overlay3d:active { cursor: grabbing; }
 .screen [hidden] { display: none; }
+.loading-banner { position: absolute; left: 50%; top: 14px; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; min-width: min(320px, 86%); max-width: 90%; padding: 8px 13px; background: rgba(12, 18, 20, .86); border: 1px solid rgba(131, 200, 175, .55); border-radius: 6px; z-index: 7; pointer-events: none; box-shadow: 0 4px 16px rgba(0, 0, 0, .45); }
+.loading-banner[hidden] { display: none; }
+.loading-banner .spinner { width: 16px; height: 16px; flex: 0 0 16px; border: 2px solid rgba(131, 200, 175, .28); border-top-color: #8adbc0; border-radius: 50%; animation: t1spin .75s linear infinite; }
+.loading-banner .loading-body { flex: 1; min-width: 0; }
+#loadingText { font: 12px/1.3 "Segoe UI", sans-serif; color: #dff2eb; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.loading-track { height: 4px; margin-top: 5px; background: rgba(131, 200, 175, .2); border-radius: 2px; overflow: hidden; }
+#loadingFill { height: 100%; width: 0%; background: linear-gradient(90deg, #52b896, #9bf0d1); transition: width .16s ease-out; }
+@keyframes t1spin { to { transform: rotate(360deg); } }
 #view { background: #1d282a; border: 1px solid #3c4d4f; color: #b5ddd0; padding: 4px 9px; border-radius: 4px; font-size: 13px; white-space: nowrap; }
 .timeline-wrap { position: relative; margin: 4px 0 12px; }
 #timelineTicks { display: block; width: 100%; height: 14px; border-radius: 3px; background: #1a2224; margin-bottom: 3px; }

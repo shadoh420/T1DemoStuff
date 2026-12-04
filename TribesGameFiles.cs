@@ -1072,6 +1072,150 @@ sealed class TribesGameFiles
         return ms.ToArray();
     }
 
+    // Decodes a texture for WebAssembly without re-encoding palettized bitmaps through ZLib PNG compression:
+    // returns raw PNG bytes when the source is already PNG, or a tagged raw RGBA payload
+    // ("RGBA" magic + uint32 width + uint32 height + RGBA8 bytes) when decoded from PBMP or embedded PFT.
+    public byte[] BuildTextureRaw(string sessionKey, string texPath, string skin = null)
+    {
+        if (!_sessions.TryGetValue(sessionKey, out var session))
+            throw new InvalidDataException("Asset session not found.");
+        string clean = (texPath ?? "").Trim().Replace('\\', '/');
+        if (string.IsNullOrEmpty(clean)) throw new FileNotFoundException("Empty texture path.");
+        string cacheKey = $"rawtex|{sessionKey}|{clean}|{skin ?? ""}";
+        if (_texCache.TryGetValue(cacheKey, out var cached)) return cached;
+
+        string lookup = clean;
+        if (!string.IsNullOrWhiteSpace(skin) && !skin.Equals("base", StringComparison.OrdinalIgnoreCase))
+        {
+            string bare = Path.GetFileName(clean);
+            if (bare.StartsWith("base.", StringComparison.OrdinalIgnoreCase))
+            {
+                string skinned = skin.Trim() + bare[4..];
+                if (TryReadResource(session.Catalog, skinned, out _)) lookup = skinned;
+            }
+        }
+
+        string stem = Path.ChangeExtension(lookup, null);
+        if (lookup.EndsWith(".pft.000.png", StringComparison.OrdinalIgnoreCase) && !TryReadResource(session.Catalog, lookup, out _))
+        {
+            byte[] page = DecodePftEmbeddedPageRgba(session.Catalog, lookup[..^8], session.Palettes)
+                ?? throw new FileNotFoundException("Font page not found: " + lookup);
+            return _texCache[cacheKey] = page;
+        }
+        TribesSelectedResource res = null;
+        bool isPng = false;
+        if (lookup.EndsWith(".png", StringComparison.OrdinalIgnoreCase) && TryReadResource(session.Catalog, lookup, out res))
+            isPng = true;
+        else if (TryReadResource(session.Catalog, stem + ".png", out res))
+            isPng = true;
+        else if (!TryReadResource(session.Catalog, lookup, out res) && !TryReadResource(session.Catalog, clean, out res))
+            throw new FileNotFoundException("Texture not found: " + lookup);
+        byte[] raw = res.ToArray();
+        string logical = res.LogicalPath;
+
+        if (isPng || (raw.Length > 8 && raw[0] == 0x89 && raw[1] == 0x50 && raw[2] == 0x4E && raw[3] == 0x47))
+            return _texCache[cacheKey] = raw;
+
+        using var ms = new MemoryStream(raw, false);
+        if (!TribesResourceDecoders.TryReadBitmap(ms, logical, out var bmp, out _))
+            throw new InvalidDataException("Unsupported bitmap format: " + logical);
+
+        var pixels = DecodeBitmapPixels(bmp, logical, session.Palettes);
+        return _texCache[cacheKey] = EncodeRawRgba(bmp.Width, bmp.Height, pixels);
+    }
+
+    static byte[] EncodeRawRgba(int width, int height, TribesRgba32[] pixels)
+    {
+        var buf = new byte[12 + pixels.Length * 4];
+        buf[0] = (byte)'R'; buf[1] = (byte)'G'; buf[2] = (byte)'B'; buf[3] = (byte)'A';
+        BitConverter.TryWriteBytes(buf.AsSpan(4, 4), (uint)width);
+        BitConverter.TryWriteBytes(buf.AsSpan(8, 4), (uint)height);
+        int dst = 12;
+        for (int i = 0; i < pixels.Length; i++)
+        {
+            var p = pixels[i];
+            buf[dst++] = p.Red;
+            buf[dst++] = p.Green;
+            buf[dst++] = p.Blue;
+            buf[dst++] = p.Alpha;
+        }
+        return buf;
+    }
+
+    static TribesRgba32[] DecodeBitmapPixels(TribesBitmap bmp, string logical, TribesPalette[] palettes)
+    {
+        TribesRgba32[] pixels;
+        if (!TribesBitmapRgbaDecoder.TryDecodeMipLevel(
+            bmp, 0, logical, 0, palettes, out pixels, out _,
+            allowEnvironmentIndexedColorKey: true, allowDrawFlags: true))
+        {
+            pixels = FallbackDecodeBitmap(bmp, palettes);
+        }
+        string bareLower = Path.GetFileName(logical).ToLowerInvariant();
+        if (bareLower.StartsWith("hh_") || bareLower.StartsWith("hj_") || bareLower.StartsWith("hw_") ||
+            bareLower.StartsWith("hp_") || bareLower.StartsWith("h_") || bareLower.StartsWith("i_") || bareLower.EndsWith(".pft"))
+        {
+            for (int i = 0; i < pixels.Length; i++)
+            {
+                var px = pixels[i];
+                if (px.Red <= 2 && px.Green <= 2 && px.Blue <= 2)
+                    pixels[i] = new TribesRgba32(0, 0, 0, 0);
+            }
+        }
+        else if ((bareLower.StartsWith("smoke") || bareLower.StartsWith("rsmoke")) && pixels.All(p => p.Alpha == 255))
+        {
+            for (int i = 0; i < pixels.Length; i++)
+            {
+                var px = pixels[i];
+                int lum = Math.Max(px.Red, Math.Max(px.Green, px.Blue));
+                byte a = (byte)Math.Clamp((lum - 14) * 255 / 190, 0, 220);
+                pixels[i] = new TribesRgba32(px.Red, px.Green, px.Blue, a);
+            }
+        }
+        return pixels;
+    }
+
+    static byte[] DecodePftEmbeddedPageRgba(TribesResourceCatalog catalog, string pftPath, TribesPalette[] palettes)
+    {
+        if (!TryReadResource(catalog, pftPath, out var res) || palettes == null || palettes.Length == 0) return null;
+        byte[] raw = res.ToArray();
+        if (raw.Length < 60) return null;
+        long tables = 60L + BitConverter.ToInt16(raw, 56) * 2L + BitConverter.ToInt32(raw, 20) * 8L;
+        int at = tables < 60 || tables >= raw.Length ? -1 : raw.AsSpan((int)tables).IndexOf("PBMP"u8);
+        if (at < 0) return null;
+        int p = (int)tables + at + 8;
+        long end = Math.Min(raw.Length, p + (long)BitConverter.ToUInt32(raw, p - 4));
+        int width = 0, height = 0, depth = 0;
+        while (p + 8 <= end)
+        {
+            string tag = Encoding.ASCII.GetString(raw, p, 4);
+            int size = BitConverter.ToInt32(raw, p + 4);
+            if (size < 0 || p + 8L + size > raw.Length) return null;
+            if (tag == "head" && size >= 16)
+            {
+                width = BitConverter.ToInt32(raw, p + 12);
+                height = BitConverter.ToInt32(raw, p + 16);
+                depth = BitConverter.ToInt32(raw, p + 20);
+            }
+            else if (tag == "data")
+            {
+                if (depth != 8 || width <= 0 || height <= 0 || width > 1024 || height > 1024 || (long)width * height > size) return null;
+                var colors = palettes[0].Colors;
+                var pixels = new TribesRgba32[width * height];
+                for (int i = 0; i < pixels.Length; i++)
+                {
+                    byte index = raw[p + 8 + i];
+                    if (index == 0 || index >= colors.Count) continue;
+                    var c = colors[index];
+                    pixels[i] = new TribesRgba32(c.Red, c.Green, c.Blue, 255);
+                }
+                return EncodeRawRgba(width, height, pixels);
+            }
+            p += 8 + size;
+        }
+        return null;
+    }
+
     public byte[] BuildTexturePng(string sessionKey, string texPath, string skin = null)
     {
         if (!_sessions.TryGetValue(sessionKey, out var session))
