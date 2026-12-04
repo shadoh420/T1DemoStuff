@@ -111,8 +111,13 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                     a.JumpImpulse = f.F("jumpImpulse"); a.Mass = f.F("mass"); a.Drag = f.F("drag");
                     f.Raw("density?", 32);
                     a.JetForce = f.F("jetForce");
-                    f.Block("jetSound", GSound);
-                    for (int i = 0; i < FootSoundCount; i++) { f.Block("rFoot", GSound); f.Block("lFoot", GSound); }
+                    a.JetSound = f.Block("jetSound", GSound);
+                    for (int i = 0; i < FootSoundCount; i++)
+                    {
+                        int rf = f.Block("rFoot", GSound);
+                        int lf = f.Block("lFoot", GSound);
+                        if (i == 0) { a.FootSoundR = rf; a.FootSoundL = lf; }
+                    }
                     f.I("footPrint0"); f.I("footPrint1");
                     a.BoxWidth = f.F("boxWidth"); a.BoxDepth = f.F("boxDepth");
                     a.BoxNormalHeight = f.F("boxNormalHeight"); a.BoxCrouchHeight = f.F("boxCrouchHeight");
@@ -134,11 +139,18 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                         ImageMounts[block] = new[] { mountPoint, mo.X, mo.Y, mo.Z, mr.X, mr.Y, mr.Z, weaponType };
                     }
                     ImageAmmoTypes[block] = f.I("ammoType");
-                    f.F("activateTime"); f.F("fireTime"); f.F("reloadTime"); f.F("spinUpTime"); f.F("spinDownTime"); f.F("mass");
+                    f.F("activateTime");
+                    ImageFireTimes[block] = f.F("fireTime");
+                    f.F("reloadTime"); f.F("spinUpTime"); f.F("spinDownTime"); f.F("mass");
                     for (int i = 0; i < 6; i++)
                     {
                         int sfx = f.Block("sfx" + i, GSound);
-                        if (i == 1 && sfx >= 0) ImageFireSounds[block] = sfx;
+                        if (sfx < 0) continue;
+                        if (i == 0) ImageActivateSounds[block] = sfx;
+                        else if (i == 1) ImageFireSounds[block] = sfx;
+                        else if (i == 3) ImageReloadSounds[block] = sfx;
+                        else if (i == 4) ImageSpinUpSounds[block] = sfx;
+                        else if (i == 5) ImageSpinDownSounds[block] = sfx;
                     }
                     f.I("lightType"); f.F("lightRadius"); f.F("lightTime"); f.Vec("lightColor");
                     f.F("minEnergy"); f.F("maxEnergy");
@@ -269,7 +281,12 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
         public readonly System.Collections.Generic.Dictionary<int, int> ImageAmmoTypes = new System.Collections.Generic.Dictionary<int, int>();
         // Image datablock: [mountPoint, offset x/y/z, rotation x/y/z, weaponType (0 normal, 1 spinning, 2 sustained, 3 disc)].
         public readonly System.Collections.Generic.Dictionary<int, float[]> ImageMounts = new System.Collections.Generic.Dictionary<int, float[]>();
+        public readonly System.Collections.Generic.Dictionary<int, int> ImageActivateSounds = new System.Collections.Generic.Dictionary<int, int>();
         public readonly System.Collections.Generic.Dictionary<int, int> ImageFireSounds = new System.Collections.Generic.Dictionary<int, int>();
+        public readonly System.Collections.Generic.Dictionary<int, int> ImageReloadSounds = new System.Collections.Generic.Dictionary<int, int>();
+        public readonly System.Collections.Generic.Dictionary<int, int> ImageSpinUpSounds = new System.Collections.Generic.Dictionary<int, int>();
+        public readonly System.Collections.Generic.Dictionary<int, int> ImageSpinDownSounds = new System.Collections.Generic.Dictionary<int, int>();
+        public readonly System.Collections.Generic.Dictionary<int, float> ImageFireTimes = new System.Collections.Generic.Dictionary<int, float>();
         public readonly System.Collections.Generic.Dictionary<int, int> ExplosionSounds = new System.Collections.Generic.Dictionary<int, int>();
         public readonly System.Collections.Generic.Dictionary<int, string> ExplosionShapes = new System.Collections.Generic.Dictionary<int, string>();
         public readonly System.Collections.Generic.Dictionary<int, string> ArmorFlameShapes = new System.Collections.Generic.Dictionary<int, string>();

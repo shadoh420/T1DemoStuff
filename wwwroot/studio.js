@@ -429,6 +429,7 @@ function frame(now) {
     else {
       update(position + dt * spd);
       audio.step(demo, prevPos, position, renderer3d.lastCam, spd);
+      audio.updateLoops(demo, renderer3d.lastCam, renderer3d.lastPlayers, !isRoute2D(), spd);
     }
     if (position >= demo.duration / 1000 || (usingVideo() && video.ended)) pause();
     needRedraw = false;
@@ -547,8 +548,38 @@ function setPanelCollapsed(collapsed) {
 el('toggleSidebar').onclick = () => setPanelCollapsed(!document.body.classList.contains('panel-collapsed'));
 try { setPanelCollapsed(localStorage.getItem('t1studio.panelCollapsed') === '1'); } catch {}
 
-// Fullscreen playback (F / Esc) with an auto-hiding transport bar
 const screenBox = document.querySelector('.screen');
+// Theater view (T): expands playback viewport while keeping all camera, HUD, and transport controls visible
+let panelBeforeTheater = null;
+function setTheaterMode(on, fromInit = false) {
+  const was = document.body.classList.contains('theater');
+  document.body.classList.toggle('theater', on);
+  if (el('theater')) {
+    el('theater').textContent = on ? 'Standard' : 'Theater';
+    el('theater').setAttribute('aria-pressed', String(on));
+  }
+  if (!fromInit && on !== was) {
+    if (on) {
+      panelBeforeTheater = document.body.classList.contains('panel-collapsed');
+      setPanelCollapsed(true);
+    } else if (panelBeforeTheater !== null) {
+      setPanelCollapsed(panelBeforeTheater);
+      panelBeforeTheater = null;
+    }
+    screenBox.style.height = '';
+  } else if (fromInit && on) {
+    setPanelCollapsed(true);
+  }
+  try { localStorage.setItem('t1studio.theater', on ? '1' : '0'); } catch {}
+  drawTimelineTicks(demo);
+  renderCurrentView();
+}
+
+// Fullscreen playback (F / Esc) with an auto-hiding transport bar
+if (el('theater')) {
+  el('theater').onclick = () => setTheaterMode(!document.body.classList.contains('theater'));
+  try { if (localStorage.getItem('t1studio.theater') === '1') setTheaterMode(true, true); } catch {}
+}
 let idleTimer = 0;
 function toggleFullscreen() {
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
@@ -587,6 +618,7 @@ document.addEventListener('keydown', e => {
   const tag = e.target?.tagName;
   if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
   if (e.key.toLowerCase() === 'b' && !e.ctrlKey && !e.metaKey && !(renderer3d.mode === 'free' && e.target === hudCanvas)) { e.preventDefault(); el('toggleSidebar').click(); return; }
+  if (e.key.toLowerCase() === 't' && !e.ctrlKey && !e.metaKey && !(renderer3d.mode === 'free' && e.target === hudCanvas)) { e.preventDefault(); setTheaterMode(!document.body.classList.contains('theater')); return; }
   if (document.fullscreenElement) {
     if (e.key === 'Escape') { document.exitFullscreen().catch(() => {}); return; }
     wakeFsBar();

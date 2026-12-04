@@ -94,6 +94,11 @@
     for (let k = i; k >= 0 && list[i][0] - list[k][0] <= 1500; k--) {
       if ((list[k][6] | 0) & 128) { lastFireMs = list[k][0]; break; }
     }
+    const weaponId = a.length > 7 ? (a[7] | 0) : -1;
+    let sw = i;
+    while (sw > 0 && (list[sw - 1].length > 7 ? (list[sw - 1][7] | 0) : -1) === weaponId && list[i][0] - list[sw - 1][0] < 3000) sw--;
+    const switchAgeSec = sw > 0 && (list[sw - 1].length > 7 ? (list[sw - 1][7] | 0) : -1) !== weaponId
+      ? Math.max(0, (ms - list[sw][0]) / 1000) : 99;
     // Time since the current dead / jetting state began (drives one-shot die / jet sequences)
     const stateSince = bit => {
       let k = i;
@@ -108,7 +113,7 @@
       shape: actor.shape || 'larmor.dts',
       skin: actor.skin || 'base',
       kind: actor.kind,
-      weaponId: a.length > 7 ? (a[7] | 0) : -1,
+      weaponId,
       packId: a.length > 8 ? (a[8] | 0) : -1,
       x, y, z, yaw, pitch, vx, vy, vz,
       speed: hypot3(vx, vy, vz),
@@ -119,6 +124,7 @@
       mounted: !!(flags & 32),
       hasFlag: !!(flags & 64),
       fireAgeSec: lastFireMs > -1e8 ? Math.max(0, (ms - lastFireMs) / 1000) : 99,
+      switchAgeSec,
       deadSec: (flags & 1) ? stateSince(1) : 0,
       jetSec: (flags & 2) ? stateSince(2) : 0,
       walkSec: walk / 8, // run sequences play at 1x at 8 m/s
@@ -346,7 +352,8 @@
       y += (next[2] - (a[2] + a[5] * span)) * w;
       z += (next[3] - (a[3] + a[6] * span + 0.5 * g * span * span)) * w;
     }
-    return { cls: actor.class, shape: actor.shape || '', x, y, z, vx: a[4], vy: a[5], vz: a[6] + g * age, age, exploded: false, beam: false };
+    const totalAge = Math.max(0, (ms - list[0][0]) / 1000);
+    return { cls: actor.class, shape: actor.shape || '', x, y, z, vx: a[4], vy: a[5], vz: a[6] + g * age, age, totalAge, resting, exploded: false, beam: false };
   }
 
   function sampleControl(controls, ms) {
@@ -1453,7 +1460,7 @@
           cam = {
             pos: (self && !self.dead) ? this._eyeWorld(ctrl.x, ctrl.y, ctrl.z, ctrl.yaw, ctrl.pitch, self.shape, self.crouching, 1.75) : [ctrl.x, ctrl.y, ctrl.z + 1.75],
             yaw: ctrl.yaw, pitch: ctrl.pitch,
-            hideGhost: ctrl.ghost, vehicleGhost: -1, firstPerson: true,
+            hideGhost: ctrl.ghost, vehicleGhost: -1, firstPerson: true, isRecorderPov: true,
             label: 'Recorded (1st Person)' + (focus ? ' · ' + focus.name : ''),
             focus
           };        } else if (ctrl.kind === 2) {
@@ -1461,7 +1468,7 @@
           const pos = add(add([ctrl.x, ctrl.y, ctrl.z + 1.95], mul(b.forward, 1.35)), mul(b.up, 0.25));
           cam = {
             pos, yaw: ctrl.yaw, pitch: ctrl.pitch,
-            hideGhost: -1, vehicleGhost: ctrl.ghost, firstPerson: true,
+            hideGhost: -1, vehicleGhost: ctrl.ghost, firstPerson: true, isRecorderPov: true,
             label: 'Recorded Pilot · ' + (focusVeh?.name || 'Vehicle'),
             focus: focusVeh
           };
@@ -1501,7 +1508,8 @@
         } else {
           const eyeH = tgt.dead ? 0.45 : tgt.crouching ? 1.2 : 1.75;
           const eyePos = tgt.dead ? [tgt.x, tgt.y, tgt.z + eyeH] : this._eyeWorld(tgt.x, tgt.y, tgt.z, tgt.yaw, tgt.pitch, tgt.shape, tgt.crouching, eyeH);
-          cam = { pos: eyePos, yaw: tgt.yaw, pitch: tgt.pitch, hideGhost: tgt.ghost, vehicleGhost: -1, firstPerson: true, label: '1st Person · ' + tgt.name, focus: tgt };
+          const isRecorderPov = !!(ctrl && ctrl.kind === 0 && tgt.ghost === ctrl.ghost);
+          cam = { pos: eyePos, yaw: tgt.yaw, pitch: tgt.pitch, hideGhost: tgt.ghost, vehicleGhost: -1, firstPerson: true, isRecorderPov, label: '1st Person · ' + tgt.name, focus: tgt };
         }
       }
 
@@ -1721,8 +1729,11 @@
       if (!cam.firstPerson || cam.vehicleGhost >= 0) return;
       const focus = cam.focus;
       if (focus && (focus.dead || focus.mounted)) return;
+      const recPov = !!cam.isRecorderPov;
       const wShapes = scene.weaponShapes || [];
-      const wId = (hud && hud.weaponId >= 0) ? hud.weaponId : (focus && focus.weaponId >= 0 ? focus.weaponId : -1);
+      const wId = recPov
+        ? ((hud && hud.weaponId >= 0) ? hud.weaponId : (focus && focus.weaponId >= 0 ? focus.weaponId : -1))
+        : (focus && focus.weaponId >= 0 ? focus.weaponId : -1);
       if (wId < 0 || wId >= wShapes.length) return;
       const wk = wShapes[wId].toLowerCase();
       const wm = this._shapes.get(wk) || this._shapes.get(wk + '.dts');
@@ -1733,7 +1744,9 @@
       const bobAmt = clamp(speed / 22, 0, 1) * (focus && focus.contact ? 1.0 : 0.35);
       const bobX = Math.sin(timeSec * 6.5) * 0.012 * bobAmt;
       const bobY = Math.abs(Math.cos(timeSec * 6.5)) * 0.014 * bobAmt;
-      const fireAge = Math.min(hud ? hud.fireAgeSec : 99, focus ? focus.fireAgeSec : 99);
+      const fireAge = recPov
+        ? Math.min(hud ? hud.fireAgeSec : 99, focus ? focus.fireAgeSec : 99)
+        : (focus ? focus.fireAgeSec : 99);
       const recoil = fireAge < 0.22 ? Math.sin((1 - fireAge / 0.22) * Math.PI * 0.5) : 0;
 
       // Render viewmodel in camera-local coordinates with cleared depth so it never clips walls
@@ -1766,9 +1779,12 @@
         ? mat3Apply(tribesEulerMat3(-cam.pitch, 0, 0), sub(nodes.hand, nodes.eye)) : [0.30, 0.44, -0.37];
       const [lPos, lRot] = imageLocal((scene.weaponMounts || [])[wId], [mountOff[0] + bobX, mountOff[1], mountOff[2] - bobY], IDENTITY_MAT3);
       const [pos, rot] = this._imageXf(wm.anim, lPos, lRot);
-      const switchAge = hud ? hud.switchAgeSec : 99;
+      const switchAge = recPov
+        ? (hud ? hud.switchAgeSec : 99)
+        : (focus ? focus.switchAgeSec : 99);
+      const ammo = (recPov && hud) ? hud.ammo : -1;
       const wImage = (scene.weaponMounts || [])[wId];
-      const wPose = weaponPose(wm.anim, fireAge, switchAge, timeSec, wImage ? wImage[7] | 0 : 0, hud ? hud.ammo : -1);
+      const wPose = weaponPose(wm.anim, fireAge, switchAge, timeSec, wImage ? wImage[7] | 0 : 0, ammo);
       this._drawTexturedMesh(wm.batches, pos, rot, '', [1, 1, 1], wPose);
       this._flushTranslucent();
 
@@ -1939,8 +1955,8 @@
       const spr = k => this._hudImages.get(k) || null;
       const prevSmooth = hctx.imageSmoothingEnabled;
 
-      // Red damage flash vignette when hit
-      if (this.showHud && hud && hud.damageFlash > 0.03 && cam.firstPerson) {
+      // Red damage flash vignette when hit (recorder POV only)
+      if (this.showHud && hud && hud.damageFlash > 0.03 && cam.firstPerson && cam.isRecorderPov) {
         const a = clamp(hud.damageFlash * 0.40, 0, 0.42);
         const grad = hctx.createRadialGradient(cssW * 0.5, cssH * 0.5, cssH * 0.22, cssW * 0.5, cssH * 0.5, cssW * 0.65);
         grad.addColorStop(0, 'rgba(220, 28, 18, 0)');
@@ -2015,7 +2031,9 @@
       const pft = (name, text, x, y, fallbackCss) => this._pftText(hctx, name, text, x, y, fallbackCss);
 
       // 1. healthHud (0,0) and jetPackHud (0,35): hudtrans bezel, HH/HJ icon, 85 px clipped fill between end caps.
-      if (hud) {
+      // Only show the recorder's own health/energy bars when viewing the recorder (or overview/free cam).
+      const showRecHud = !!(hud && (cam.isRecorderPov || !cam.focus));
+      if (showRecHud) {
         const border = spr('hudtrans');
         const bar = (oy, flip, icon, iconY, clipY, frac, endImg, fillCss) => {
           if (border) {
@@ -2142,19 +2160,25 @@
       }
 
       // 4. weaponHud (0,404 -> bottom-anchored): CurrentWeaponHud wedge frame, 22 px rows of icon + ammoSh count plate.
-      if (hud) {
+      if (showRecHud || (cam.focus && (cam.focus.weaponId >= 0 || cam.focus.packId >= 0))) {
         const wShapes = scene.weaponShapes || [];
         const pNames = scene.packNames || [];
-        const wId = (hud.weaponId >= 0) ? hud.weaponId : (cam.focus && cam.focus.weaponId >= 0 ? cam.focus.weaponId : -1);
+        const wId = showRecHud
+          ? ((hud.weaponId >= 0) ? hud.weaponId : (cam.focus && cam.focus.weaponId >= 0 ? cam.focus.weaponId : -1))
+          : (cam.focus && cam.focus.weaponId >= 0 ? cam.focus.weaponId : -1);
+        const pId = showRecHud ? hud.packId : (cam.focus && cam.focus.packId >= 0 ? cam.focus.packId : -1);
         const wShape = (wId >= 0 && wId < wShapes.length) ? wShapes[wId] : '';
-        const pName = (hud.packId >= 0 && hud.packId < pNames.length) ? pNames[hud.packId] : '';
+        const pName = (pId >= 0 && pId < pNames.length) ? pNames[pId] : '';
         const rows = [];
-        if (wId >= 0) rows.push({ icon: spr(this._weaponHudKey(wShape)), count: hud.ammo < 0 ? -1 : hud.ammo, on: true });
-        if (hud.packId >= 0) rows.push({ icon: spr(this._packHudKey(pName)), count: null, on: true });
-        // Grenades, mines and repair kits share the frame (the released HUD shows them only in the inventory screen)
-        rows.push({ icon: spr('i_grenade'), count: hud.grenades, on: hud.grenades > 0 });
-        rows.push({ icon: spr('i_mine'), count: hud.mines, on: hud.mines > 0 });
-        rows.push({ icon: spr('i_kit'), count: hud.kit, on: hud.kit > 0 });
+        if (wId >= 0) rows.push({ icon: spr(this._weaponHudKey(wShape)), count: showRecHud ? (hud.ammo < 0 ? -1 : hud.ammo) : null, on: true });
+        if (pId >= 0) rows.push({ icon: spr(this._packHudKey(pName)), count: null, on: true });
+        if (showRecHud) {
+          // Grenades, mines and repair kits share the frame (the released HUD shows them only in the inventory screen)
+          rows.push({ icon: spr('i_grenade'), count: hud.grenades, on: hud.grenades > 0 });
+          rows.push({ icon: spr('i_mine'), count: hud.mines, on: hud.mines > 0 });
+          rows.push({ icon: spr('i_kit'), count: hud.kit, on: hud.kit > 0 });
+        }
+        if (rows.length) {
         const h = rows.length * 22 + 10, oy = H - h;
         const off = [2, 8, 8, 2, 24, 2, 30, 8];
         hctx.fillStyle = 'rgba(1, 1, 1, 0.59)';
@@ -2182,6 +2206,7 @@
             const txt = String(Math.min(999, r.count)), box = this._pftMeasure(f, '888');
             pft(f, txt, 34 + Math.floor((box - this._pftMeasure(f, txt)) / 2), y - 1, r.on ? '#00ff00' : '#006400');
           }
+        }
         }
       }
       hctx.restore();
@@ -2263,6 +2288,7 @@
           if (pr) projectiles.push(pr);
         }
       }
+      this.lastPlayers = players;
       const ctrl = sampleControl(scene.controls, ms);
       const cam = this._resolveCamera(demo, ms, players, vehicles, ctrl);
       const basis = cameraBasis(cam.yaw, cam.pitch);
@@ -2417,7 +2443,7 @@
                 const [wPos, wRot] = this._imageXf(wm.anim, lPos, lRot);
                 const [wx, wy, wz] = wPos;
                 const wImage = (scene.weaponMounts || [])[p.weaponId];
-                const wPose = weaponPose(wm.anim, p.fireAgeSec, 99, timeSec, wImage ? wImage[7] | 0 : 0);
+                const wPose = weaponPose(wm.anim, p.fireAgeSec, p.switchAgeSec ?? 99, timeSec, wImage ? wImage[7] | 0 : 0);
                 this._drawTexturedMesh(wm.batches, wPos, wRot, '', [1, 1, 1], wPose);
                 if (p.fireAgeSec < 0.08) {
                   const mf = (1 - p.fireAgeSec / 0.08) * 0.85;
@@ -2539,52 +2565,103 @@
             const pk = (pr.shape || '').toLowerCase();
             const pm = pk ? (this._shapes.get(pk) || this._shapes.get(pk + '.dts')) : null;
             const isDisc = pr.cls === 'RocketDumb' || pr.cls === 'SeekingMissile';
-            const isNade = (pr.cls === 'Grenade' || pr.cls === 'Mine') && hypot3(pr.vx, pr.vy, pr.vz) > 0.5; // tumbles in flight only
             const isMortar = pk.includes('mortar');
+            const isGrenadeShape = pk.includes('grenade');
+            const isLobbed = pr.cls === 'Grenade' || pr.cls === 'Mine';
             const isPlasma = pk.includes('plasma');
+            const isFusion = pk.includes('fusion');
+            const isBlaster = pk.includes('enbolt') || pk.includes('blaster');
             const vlen = hypot3(pr.vx, pr.vy, pr.vz);
             const horiz = Math.hypot(pr.vx, pr.vy);
             const yaw = horiz > 0.1 ? Math.atan2(-pr.vx, pr.vy) : 0;
             const pitch = vlen > 0.1 ? Math.atan2(pr.vz, horiz) : 0;
+            const flightAge = pr.totalAge ?? pr.age;
+            const grav = scene.gravity || -20.0;
             if (pm) {
-              const rot = isNade
-                ? tribesEulerMat3(pr.age * 7.5, pr.age * 5.2, yaw)
-                : tribesEulerMat3(pitch, 0, yaw);
+              const tumble = isLobbed && !isMortar && !pr.resting && vlen > 0.5;
+              const rot = tumble
+                ? tribesEulerMat3(flightAge * 7.5, flightAge * 5.2, yaw)
+                : (isLobbed && pr.resting) ? tribesEulerMat3(0, 0, yaw) : tribesEulerMat3(pitch, 0, yaw);
               this._drawTexturedMesh(pm.batches, [pr.x, pr.y, pr.z], rot, '', [1, 1, 1],
-                pm.anim ? samplePose(pm.anim, 'ambient', pr.age) : null);
+                pm.anim ? samplePose(pm.anim, 'ambient', flightAge) : null);
             } else {
-              const glowCol = isDisc ? [0.42, 0.92, 1.0, 0.95] : isPlasma ? [1.0, 0.62, 0.22, 0.95] : [1.0, 0.90, 0.55, 0.92];
-              this._pushBillboard(true, this._effectTex('discGlow', 0), [pr.x, pr.y, pr.z], isDisc ? 0.6 : 0.32, basis, glowCol);
+              const glowCol = isDisc ? [0.42, 0.92, 1.0, 0.95] : isMortar ? [0.52, 1.0, 0.34, 0.95] : isPlasma ? [1.0, 0.62, 0.22, 0.95] : isBlaster ? [0.42, 0.80, 1.0, 0.95] : [1.0, 0.90, 0.55, 0.92];
+              this._pushBillboard(true, this._effectTex('discGlow', 0), [pr.x, pr.y, pr.z], isDisc ? 0.52 : 0.32, basis, glowCol);
             }
             if (isDisc) {
-              this._pushBillboard(true, this._effectTex('discGlow', 0), [pr.x, pr.y, pr.z], 0.85, basis, [0.45, 0.92, 1.0, 0.75], timeSec * 9);
+              this._pushBillboard(true, this._effectTex('discGlow', 0), [pr.x, pr.y, pr.z], 0.44, basis, [0.45, 0.92, 1.0, 0.70], timeSec * 9);
               if (vlen > 1) {
+                const maxDist = vlen * flightAge;
+                const tailLen = Math.min(5.0, vlen * 0.08, maxDist);
                 const dir = mul([pr.vx, pr.vy, pr.vz], -1 / vlen);
-                const tailEnd = add([pr.x, pr.y, pr.z], mul(dir, Math.min(7.5, vlen * 0.085)));
-                this._pushBeam(true, this._effectTex('laserBeam', 0), [pr.x, pr.y, pr.z], tailEnd, 0.28, cam.pos, [0.35, 0.86, 1.0, 0.72]);
+                if (tailLen > 0.2) {
+                  const tailEnd = add([pr.x, pr.y, pr.z], mul(dir, tailLen));
+                  this._pushBeam(true, this.gpu.radialTex, [pr.x, pr.y, pr.z], tailEnd, 0.12, cam.pos, [0.42, 0.92, 1.0, 0.68]);
+                }
                 for (let k = 1; k <= 3; k++) {
+                  if (k * 1.4 > maxDist) break;
                   const pt = add([pr.x, pr.y, pr.z], mul(dir, k * 1.4));
-                  this._pushBillboard(false, this._effectTex('rsmoke', k / 4), pt, 0.35 + k * 0.14, basis, [0.78, 0.86, 0.92, 0.30 - k * 0.07], k * 1.3);
+                  this._pushBillboard(false, this._effectTex('rsmoke', k / 4), pt, 0.30 + k * 0.12, basis, [0.78, 0.86, 0.92, 0.28 - k * 0.06], k * 1.3);
                 }
               }
-            } else if (isNade) {
-              if (vlen > 0.5 && pr.cls === 'Grenade') { // launcher grenades smoke; hand grenades (MineData) do not
-                const dir = mul([pr.vx, pr.vy, pr.vz], -1 / vlen);
-                const steps = isMortar ? 6 : 4;
-                const spacing = isMortar ? 1.15 : 0.75;
+            } else if (isMortar) {
+              // Iconic Tribes 1 green mortar glow + glowing mtrl00..07 parabolic trail
+              const pulse = 0.72 + 0.28 * Math.sin(timeSec * 22);
+              const coreRad = pr.resting ? 0.46 : 0.58;
+              this._pushBillboard(true, this._effectTex('mortarTrail', 0), [pr.x, pr.y, pr.z], coreRad, basis, [0.58, 1.0, 0.36, 0.88 * pulse], timeSec * 7);
+              if (vlen > 0.8 && !pr.resting) {
+                const steps = 9;
+                const spanSec = Math.min(0.42, flightAge);
                 for (let k = 1; k <= steps; k++) {
-                  const pt = add([pr.x, pr.y, pr.z], mul(dir, k * spacing));
                   const f = k / (steps + 1);
-                  const sz = (isMortar ? 0.55 : 0.32) + f * (isMortar ? 1.25 : 0.65);
-                  const col = isMortar ? [0.72, 0.95, 0.62, 0.50 * (1 - f)] : [0.85, 0.85, 0.82, 0.42 * (1 - f)];
-                  this._pushBillboard(false, this._effectTex(isMortar ? 'smoke' : 'rsmoke', f), pt, sz, basis, col, k * 1.7 + pr.age * 2);
+                  const dt = f * spanSec;
+                  if (dt < 0.01) continue;
+                  // Backtrack along the actual parabolic arc: p(t - dt) = p - v*dt + 0.5*g*dt^2
+                  const pt = [pr.x - pr.vx * dt, pr.y - pr.vy * dt, pr.z - pr.vz * dt + 0.5 * grav * dt * dt];
+                  const sz = 0.44 + f * 0.78;
+                  this._pushBillboard(true, this._effectTex('mortarTrail', f), pt, sz, basis, [0.52, 1.0, 0.34, 0.78 * (1 - f)], k * 1.4 + flightAge * 3);
+                  if ((k & 1) === 0) {
+                    this._pushBillboard(false, this._effectTex('rsmoke', f), pt, sz * 0.95, basis, [0.68, 0.92, 0.58, 0.26 * (1 - f)], k * 1.9);
+                  }
+                }
+              }
+            } else if (isLobbed) {
+              // Hand grenades (Mine) and launcher grenades (Grenade): visible pulsing orange olite beacon
+              if (isGrenadeShape) {
+                const blink = 0.60 + 0.40 * Math.sin(timeSec * 20 + pr.x);
+                const oliteIdx = ((timeSec * 10) % 1);
+                this._pushBillboard(true, this._effectTex('olite', oliteIdx), [pr.x, pr.y, pr.z + 0.08], pr.resting ? 0.34 : 0.38, basis, [1.0, 0.64, 0.18, 0.92 * blink], 0);
+              }
+              if (vlen > 0.8 && !pr.resting && pr.cls === 'Grenade') {
+                // Launcher grenades leave light smoke along their parabolic arc; hand grenades do not
+                const steps = 5;
+                const spanSec = Math.min(0.28, flightAge);
+                for (let k = 1; k <= steps; k++) {
+                  const f = k / (steps + 1);
+                  const dt = f * spanSec;
+                  if (dt < 0.01) continue;
+                  const pt = [pr.x - pr.vx * dt, pr.y - pr.vy * dt, pr.z - pr.vz * dt + 0.5 * grav * dt * dt];
+                  const sz = 0.24 + f * 0.50;
+                  this._pushBillboard(false, this._effectTex('rsmoke', f), pt, sz, basis, [0.85, 0.85, 0.82, 0.36 * (1 - f)], k * 1.7 + flightAge * 2);
                 }
               }
             } else if (vlen > 1) {
               const dir = mul([pr.vx, pr.vy, pr.vz], -1 / vlen);
-              const tailEnd = add([pr.x, pr.y, pr.z], mul(dir, Math.min(6.0, vlen * 0.035)));
-              const bCol = isPlasma ? [1.0, 0.58, 0.18, 0.92] : pk.includes('fusion') ? [0.55, 1.0, 0.42, 0.92] : [1.0, 0.92, 0.58, 0.88];
-              this._pushBeam(true, this._effectTex('laserBeam', 0), [pr.x, pr.y, pr.z], tailEnd, isPlasma ? 0.26 : 0.12, cam.pos, bCol);
+              const maxDist = vlen * flightAge;
+              const maxLen = isPlasma ? 3.6 : isFusion ? 3.8 : isBlaster ? 3.2 : 4.5;
+              const dtFactor = isPlasma ? 0.05 : isFusion ? 0.05 : isBlaster ? 0.04 : 0.018;
+              const tailLen = Math.min(maxLen, vlen * dtFactor, maxDist);
+              const bCol = isPlasma ? [1.0, 0.60, 0.18, 0.92]
+                : isFusion ? [0.55, 1.0, 0.42, 0.92]
+                : isBlaster ? [0.42, 0.80, 1.0, 0.95]
+                : [1.0, 0.94, 0.65, 0.85];
+              const hw = isPlasma ? 0.15 : isFusion ? 0.14 : isBlaster ? 0.10 : 0.045;
+              if (tailLen > 0.15) {
+                const tailEnd = add([pr.x, pr.y, pr.z], mul(dir, tailLen));
+                this._pushBeam(true, this.gpu.radialTex, [pr.x, pr.y, pr.z], tailEnd, hw, cam.pos, bCol);
+              }
+              if (isPlasma) this._pushBillboard(true, this.gpu.radialTex, [pr.x, pr.y, pr.z], 0.36, basis, [1.0, 0.68, 0.24, 0.72]);
+              else if (isBlaster) this._pushBillboard(true, this.gpu.radialTex, [pr.x, pr.y, pr.z], 0.28, basis, [0.55, 0.88, 1.0, 0.80]);
             }
           }
         }

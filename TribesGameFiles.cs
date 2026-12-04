@@ -360,6 +360,8 @@ sealed class TribesGameFiles
         ProbeSeq("plasmaExp", "bar", 0, 12);
         ProbeSeq("smoke", "smoke", 1, 18);
         ProbeSeq("rsmoke", "rsmoke", 1, 18);
+        ProbeSeq("mortarTrail", "mtrl", 0, 8);
+        ProbeSeq("olite", "olite", 0, 5);
         ProbeSeq("zap", "zap", 1, 8);
         ProbeSeq("laserHit", "las", 0, 16);
         ProbeSingle("shock", "shock.png", "shock.bmp");

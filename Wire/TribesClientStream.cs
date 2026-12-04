@@ -143,6 +143,8 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             JumpImpulse, Mass, Drag, JetForce, BoxWidth, BoxDepth, BoxNormalHeight, BoxCrouchHeight;
         public bool CanCrouch;
         public int Explosion = -1;   // ShapeBase explosion, used when the player is blown up
+        public int JetSound = -1;    // jetpack thrust loop sound block
+        public int FootSoundL = -1, FootSoundR = -1; // default ground footstep sound blocks
         public readonly int[] AnimSounds = new int[51];   // animData sound block per animation (-1 none); die anims carry the death cry
 
         public static float Recover(float unit, int bits, float scale = 1f)

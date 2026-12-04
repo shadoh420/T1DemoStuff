@@ -64,6 +64,20 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
         public bool HasSample;
     }
 
+    sealed class PlayerAudioTrack
+    {
+        public readonly int[] FireCounts = new int[8];
+        public int WeaponItem = -2;
+        public int PrevWeaponImage = -1;
+        public bool Trigger;
+        public int AnimVersion = -1;
+        public bool HasPos, PrevContact;
+        public float PrevX, PrevY, PrevZ, PrevVZ;
+        public uint PrevMs, LastLandMs, LastStepMs;
+        public float StepDist;
+        public bool RightFoot;
+    }
+
     public static DemoIndex Read(byte[] bytes)
     {
         var rec = TribesRecording.Parse(bytes);
@@ -208,7 +222,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
         var soundFiles = new List<string>();
         var soundFileIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var sounds = new List<double[]>();
-        var playerFireCounts = new Dictionary<TribesGhost, int[]>();
+        var playerAudio = new Dictionary<TribesGhost, PlayerAudioTrack>();
         var explodedProjectiles = new HashSet<TribesGhost>();
         string palette = null;
         string skyDml = null;
@@ -391,11 +405,30 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                 activeActors[g] = tr;
                 actors.Add(actor);
             }
-            else if ((cid >= 0 && (tr.Actor.ClientId < 0 || tr.Actor.Name.StartsWith("Player ") || tr.Actor.Team < 0 || tr.Actor.Skin == "base")) ||
+            else if (tr.HasSample &&
+                     !string.Equals(tr.Actor.Shape, shape, StringComparison.OrdinalIgnoreCase) &&
+                     !string.Equals(tr.Actor.Shape, "larmor.dts", StringComparison.OrdinalIgnoreCase) &&
+                     !string.Equals(shape, "larmor.dts", StringComparison.OrdinalIgnoreCase))
+            {
+                // Armor changed on the same ghost (e.g. inventory station): end the prior actor at this timestamp
+                // and start a fresh actor with the new armor shape instead of overwriting earlier history.
+                tr.Actor.Samples.Add(new[] { (double)time, R2(tr.LastX), R2(tr.LastY), R2(tr.LastZ), R3(tr.LastYaw), R3(tr.LastPitch), 16.0, -1.0, -1.0 });
+                var actor = new SceneActor(g.Index, "Player", g.Class, shape,
+                    skin != "base" ? skin : tr.Actor.Skin,
+                    cid >= 0 ? cid : tr.Actor.ClientId,
+                    team >= 0 ? team : tr.Actor.Team,
+                    !name.StartsWith("Player ") ? name : tr.Actor.Name,
+                    new List<double[]>());
+                tr = new ActorTrack { Actor = actor };
+                activeActors[g] = tr;
+                actors.Add(actor);
+            }
+            else if ((cid >= 0 && (tr.Actor.ClientId < 0 || tr.Actor.Name.StartsWith("Player ") || tr.Actor.Team < 0 || (tr.Actor.Skin == "base" && skin != "base"))) ||
                      (tr.Actor.Shape == "larmor.dts" && shape != "larmor.dts"))
             {
                 int idx = actors.IndexOf(tr.Actor);
-                tr.Actor = tr.Actor with { ClientId = cid >= 0 ? cid : tr.Actor.ClientId, Team = team >= 0 ? team : tr.Actor.Team, Name = name, Skin = skin, Shape = shape };
+                string keepShape = tr.Actor.Shape == "larmor.dts" ? shape : tr.Actor.Shape;
+                tr.Actor = tr.Actor with { ClientId = cid >= 0 ? cid : tr.Actor.ClientId, Team = team >= 0 ? team : tr.Actor.Team, Name = name, Skin = skin, Shape = keepShape };
                 if (idx >= 0) actors[idx] = tr.Actor;
             }
             int weapon = WeaponShapeId(g);
@@ -660,9 +693,16 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                     // not Player::packUpdate. Mounted pilots follow their vehicle's live position.
                     float px = g.X, py = g.Y, pz = g.Z;
                     bool hasPlayerPos = g.HasPosition;
+                    bool curContact = g.Player.Contact;
+                    bool curJetting = g.Player.Jetting;
+                    bool curMounted = false;
+                    bool hasLocalVel = false;
+                    float localVz = 0f;
                     if (g.Index == stream.ControlGhost && stream.PlayerControl is { HasPosition: true } lpc && !g.Player.Dead)
                     {
                         px = lpc.X; py = lpc.Y; pz = lpc.Z; hasPlayerPos = true;
+                        curContact = lpc.Contact; curJetting = lpc.Jetting;
+                        hasLocalVel = true; localVz = lpc.VZ;
                         int flags = (g.Player.Dead ? 1 : 0) | (lpc.Jetting ? 2 : 0) | (lpc.Crouching ? 4 : 0) | (lpc.Contact ? 8 : 0);
                         RecordPlayerSample(g, lpc.X, lpc.Y, lpc.Z, lpc.Yaw, lpc.Pitch, flags);
                     }
@@ -679,6 +719,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                         if (hasMountPos)
                         {
                             px = mx; py = my; pz = mz; hasPlayerPos = true;
+                            curContact = false; curJetting = false; curMounted = true;
                             int flags = (g.Player.Dead ? 1 : 0) | 32; // bit 5 = mounted in vehicle
                             RecordPlayerSample(g, mx, my, mz, myaw, mpitch, flags);
                         }
@@ -689,35 +730,172 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                         RecordPlayerSample(g, g.X, g.Y, g.Z, g.RotZ, g.Player.Pitch, flags);
                     }
 
-                    // Detect weapon firing from mounted ItemImage FireCount increments
+                    // Detect weapon firing, weapon switching, reload, spinup/spindown, hard landings, and footsteps
                     bool firedNow = false;
-                    if (!playerFireCounts.TryGetValue(g, out var prevFires))
+                    if (!playerAudio.TryGetValue(g, out var pat))
                     {
-                        prevFires = new int[8];
-                        for (int slot = 0; slot < 8; slot++) prevFires[slot] = g.Player.Images[slot].FireCount;
-                        playerFireCounts[g] = prevFires;
+                        pat = new PlayerAudioTrack
+                        {
+                            WeaponItem = g.Player.Images[0].Type,
+                            Trigger = g.Player.Images[0].Trigger && !g.Player.Dead,
+                            AnimVersion = g.Player.AnimationVersion,
+                            PrevContact = curContact,
+                            PrevX = px, PrevY = py, PrevZ = pz,
+                            PrevVZ = hasLocalVel ? localVz : 0f,
+                            PrevMs = time,
+                            HasPos = hasPlayerPos && Sane(px, py, pz)
+                        };
+                        if (pat.WeaponItem >= 0 && stream.Items.TryGetValue(pat.WeaponItem, out var initW))
+                            pat.PrevWeaponImage = initW.Image;
+                        for (int slot = 0; slot < 8; slot++) pat.FireCounts[slot] = g.Player.Images[slot].FireCount;
+                        playerAudio[g] = pat;
                     }
                     else if (hasPlayerPos && Sane(px, py, pz))
                     {
+                        var w0Img = g.Player.Images[0];
+                        int curImgBlock = (w0Img.Type >= 0 && stream.Items.TryGetValue(w0Img.Type, out var curWItem)) ? curWItem.Image : -1;
+
+                        // Weapon switch sound (sfxActivate = Pku_weap.wav)
+                        if (w0Img.Type != pat.WeaponItem)
+                        {
+                            if (pat.Trigger && pat.PrevWeaponImage >= 0 &&
+                                stream.ImageSpinDownSounds.TryGetValue(pat.PrevWeaponImage, out int sdSnd0) &&
+                                stream.SoundNames.TryGetValue(sdSnd0, out var sdWav0))
+                            {
+                                AddSoundCue(time, sdWav0, 1, px, py, pz + 1.4f, 0.72);
+                                pat.Trigger = false;
+                            }
+                            if (pat.WeaponItem >= 0 && w0Img.Type >= 0 && !g.Player.Dead && curImgBlock >= 0 &&
+                                stream.ImageActivateSounds.TryGetValue(curImgBlock, out int actSnd) &&
+                                stream.SoundNames.TryGetValue(actSnd, out var actWav))
+                            {
+                                AddSoundCue(time, actWav, 1, px, py, pz + 1.4f, 0.72);
+                            }
+                            pat.WeaponItem = w0Img.Type;
+                            pat.PrevWeaponImage = curImgBlock;
+                        }
+
+                        // Chaingun spin-up / spin-down (sfxSpinUp / sfxSpinDown)
+                        bool curTrig = w0Img.Trigger && !g.Player.Dead && curImgBlock >= 0;
+                        if (curTrig != pat.Trigger)
+                        {
+                            if (curTrig && stream.ImageSpinUpSounds.TryGetValue(curImgBlock, out int suSnd) &&
+                                stream.SoundNames.TryGetValue(suSnd, out var suWav))
+                            {
+                                AddSoundCue(time, suWav, 1, px, py, pz + 1.4f, 0.75);
+                            }
+                            else if (!curTrig && pat.PrevWeaponImage >= 0 &&
+                                     stream.ImageSpinDownSounds.TryGetValue(pat.PrevWeaponImage, out int sdSnd) &&
+                                     stream.SoundNames.TryGetValue(sdSnd, out var sdWav))
+                            {
+                                AddSoundCue(time, sdWav, 1, px, py, pz + 1.4f, 0.72);
+                            }
+                            pat.Trigger = curTrig;
+                            pat.PrevWeaponImage = curImgBlock;
+                        }
+
+                        // Weapon fire + reload cues (sfxFire + sfxReload)
                         for (int slot = 0; slot < 8; slot++)
                         {
                             var img = g.Player.Images[slot];
-                            if (img.Type >= 0 && img.FireCount != prevFires[slot])
+                            if (img.Type >= 0 && img.FireCount != pat.FireCounts[slot])
                             {
-                                prevFires[slot] = img.FireCount;
+                                pat.FireCounts[slot] = img.FireCount;
                                 if (slot == 0)
                                 {
                                     firedNow = true;
                                     if (g.Index == stream.ControlGhost) localFireSeq++;
                                 }
-                                if (stream.Items.TryGetValue(img.Type, out var item) && item.Image >= 0 &&
-                                    stream.ImageFireSounds.TryGetValue(item.Image, out int sndBlock) &&
-                                    stream.SoundNames.TryGetValue(sndBlock, out var wav))
+                                if (stream.Items.TryGetValue(img.Type, out var item) && item.Image >= 0)
                                 {
-                                    AddSoundCue(time, wav, 1, px, py, pz + 1.4f, 0.85);
+                                    if (stream.ImageFireSounds.TryGetValue(item.Image, out int sndBlock) &&
+                                        stream.SoundNames.TryGetValue(sndBlock, out var wav))
+                                    {
+                                        AddSoundCue(time, wav, 1, px, py, pz + 1.4f, 0.85);
+                                    }
+                                    if (slot == 0 && stream.ImageReloadSounds.TryGetValue(item.Image, out int rSnd) &&
+                                        stream.SoundNames.TryGetValue(rSnd, out var rWav) && !string.IsNullOrEmpty(rWav) &&
+                                        !rWav.Contains("dryfire", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        float fireSec = stream.ImageFireTimes.TryGetValue(item.Image, out float ft) && ft > 0f ? ft : 0.25f;
+                                        uint delayMs = (uint)Math.Clamp(fireSec * 1000f, 120f, 1500f);
+                                        AddSoundCue(time + delayMs, rWav, 1, px, py, pz + 1.4f, 0.70);
+                                    }
                                 }
                             }
                         }
+
+                        // Hard landing clunk (animData SoundLandOnGround + local/velocity fallback) and footsteps
+                        stream.Armors.TryGetValue(g.DataBlock, out var pArm);
+                        if (g.Player.AnimationVersion != pat.AnimVersion)
+                        {
+                            pat.AnimVersion = g.Player.AnimationVersion;
+                            int anim = g.Player.Animation;
+                            if (!g.Player.Dead && pArm != null && anim is >= 0 and < 25 && anim < pArm.AnimSounds.Length &&
+                                pArm.AnimSounds[anim] >= 0 && stream.SoundNames.TryGetValue(pArm.AnimSounds[anim], out var aWav) &&
+                                !string.IsNullOrEmpty(aWav) && time - pat.LastLandMs >= 350)
+                            {
+                                AddSoundCue(time, aWav, 1, px, py, pz, 0.80);
+                                pat.LastLandMs = time;
+                            }
+                        }
+
+                        float dt = time > pat.PrevMs ? (time - pat.PrevMs) / 1000f : 0f;
+                        float estVz = hasLocalVel ? localVz : (pat.HasPos && dt > 0.015f && dt < 0.4f ? (pz - pat.PrevZ) / dt : pat.PrevVZ);
+                        if (!pat.PrevContact && curContact && !g.Player.Dead && !curMounted && time - pat.LastLandMs >= 350)
+                        {
+                            float impactVz = MathF.Min(pat.PrevVZ, estVz);
+                            if (impactVz < -10.5f)
+                            {
+                                string landWav = null;
+                                if (pArm != null)
+                                {
+                                    int ls = pArm.AnimSounds[16] >= 0 ? pArm.AnimSounds[16] : pArm.AnimSounds[15];
+                                    if (ls >= 0) stream.SoundNames.TryGetValue(ls, out landWav);
+                                }
+                                landWav ??= "Land_On_Ground.wav";
+                                double gain = Math.Clamp((-impactVz - 8f) / 22f, 0.48f, 0.88f);
+                                AddSoundCue(time, landWav, 1, px, py, pz, gain);
+                                pat.LastLandMs = time;
+                            }
+                        }
+
+                        if (curContact && !curJetting && !g.Player.Dead && !curMounted && pat.HasPos && dt > 0.005f && dt < 0.5f)
+                        {
+                            float hd = MathF.Sqrt((px - pat.PrevX) * (px - pat.PrevX) + (py - pat.PrevY) * (py - pat.PrevY));
+                            float hspeed = hd / dt;
+                            if (hspeed is >= 2.8f and <= 15.0f)
+                            {
+                                pat.StepDist += hd;
+                                if (pat.StepDist >= 3.0f && time - pat.LastStepMs >= 260)
+                                {
+                                    pat.StepDist = 0f;
+                                    pat.LastStepMs = time;
+                                    pat.RightFoot = !pat.RightFoot;
+                                    if (pArm != null)
+                                    {
+                                        int fSnd = pat.RightFoot ? pArm.FootSoundR : pArm.FootSoundL;
+                                        if (fSnd >= 0 && stream.SoundNames.TryGetValue(fSnd, out var fWav) && !string.IsNullOrEmpty(fWav))
+                                            AddSoundCue(time, fWav, 1, px, py, pz, 0.34);
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                pat.StepDist = 0f;
+                            }
+                        }
+                        else if (!curContact || curJetting)
+                        {
+                            pat.StepDist = 0f;
+                        }
+
+                        pat.PrevContact = curContact;
+                        pat.PrevX = px; pat.PrevY = py; pat.PrevZ = pz;
+                        if (!curContact || hasLocalVel) pat.PrevVZ = estVz;
+                        else pat.PrevVZ = 0f;
+                        pat.PrevMs = time;
+                        pat.HasPos = true;
                     }
                     if (firedNow && activeActors.TryGetValue(g, out var ftr) && ftr.Actor.Samples.Count > 0)
                     {
@@ -793,6 +971,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                         else if (g.Class == "LaserProjectile" && pr.Hit && isBeam && explodedProjectiles.Add(g))
                         {
                             explosions.Add(new[] { (double)time, R2(pr.EndX), R2(pr.EndY), R2(pr.EndZ), 7, 0.85 });
+                            AddSoundCue(time, "laserhit.wav", 1, pr.EndX, pr.EndY, pr.EndZ, 0.78);
                         }
                     }
                     continue;
@@ -810,6 +989,8 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                             tr = new ActorTrack { Actor = actor };
                             activeActors[g] = tr;
                             actors.Add(actor);
+                            if (!g.AtRest && MathF.Sqrt(g.VX * g.VX + g.VY * g.VY + g.VZ * g.VZ) > 2.5f)
+                                AddSoundCue(time, "throwitem.wav", 1, g.X, g.Y, g.Z, 0.72);
                         }
                         // The server resends the position about once a second but not the velocity: carry it under
                         // gravity (20 m/s², measured from the throw and the next correction).
@@ -942,6 +1123,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                         tr.Actor.Samples.Add(new[] { (double)time, R2(tr.LastX), R2(tr.LastY), R2(tr.LastZ), R3(tr.LastYaw), R3(tr.LastPitch), 0.0, 16.0 });
                 }
                 activeActors.Remove(deadGhost);
+                playerAudio.Remove(deadGhost);
             }
 
             foreach (var tkv in stream.Teams)
@@ -1051,6 +1233,9 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
             ? new[] { (float)R2(minX), (float)R2(minY), (float)R2(minZ), (float)R2(maxX), (float)R2(maxY), (float)R2(maxZ) }
             : new[] { -100f, -100f, 0f, 100f, 100f, 50f };
         foreach (var s in activeStatics.Values) allStatics.Add(s with { EndMs = end });
+        foreach (var arm in stream.Armors.Values)
+            if (arm.JetSound >= 0 && stream.SoundNames.TryGetValue(arm.JetSound, out var jWav))
+                SoundFileId(jWav);
         sounds.Sort((a, b) => a[0].CompareTo(b[0]));
         var effectShapeSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "lflame", "mflame", "hflame", "flag", "laserhit" };
         foreach (var fs in stream.ArmorFlameShapes.Values) if (!string.IsNullOrWhiteSpace(fs)) effectShapeSet.Add(fs);

@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>T1 Demo Studio</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="studio.css">
+  <link rel="stylesheet" href="studio.css?v=4">
   <script defer src="backend.js?v=2"></script>
   <script defer src="heatmap2d.js?v=3"></script>
-  <script defer src="renderer3d.js?v=3"></script>
-  <script defer src="audio.js"></script>
-  <script defer src="studio.js?v=3"></script>
+  <script defer src="renderer3d.js?v=4"></script>
+  <script defer src="audio.js?v=4"></script>
+  <script defer src="studio.js?v=4"></script>
 </head>
 <body>
   <header>
@@ -118,6 +118,7 @@
         </label>
         <label class="fov-wrap">FOV <input id="fov" type="range" min="60" max="125" step="1" value="90" disabled title="Horizontal field of view (stock default 90)"></label>
         <button id="resetCam" disabled>Reset cam</button>
+        <button id="theater" title="Larger theater view with all controls visible (T)">Theater</button>
         <button id="fullscreen" title="Fullscreen playback (F; Esc exits)">Fullscreen</button>
         <label class="chk"><input id="showHud" type="checkbox" checked> HUD</label>
         <label class="chk"><input id="showLabels" type="checkbox" checked> IFF</label>

@@ -40,6 +40,7 @@
       this.buffers = new Map(); // soundName -> AudioBuffer | null
       this.pending = new Set();
       this.active = new Set();
+      this._jetLoop = null;
       this.loadedCount = 0;
     }
 
@@ -67,11 +68,22 @@
       if (this.muted) this.stopAll();
     }
 
+    stopLoops() {
+      if (this._jetLoop) {
+        try { this._jetLoop.src.stop(); } catch {}
+        try { this._jetLoop.src.disconnect(); } catch {}
+        try { this._jetLoop.gain.disconnect(); } catch {}
+        try { this._jetLoop.pan?.disconnect(); } catch {}
+        this._jetLoop = null;
+      }
+    }
+
     stopAll() {
       for (const src of this.active) {
         try { src.stop(); } catch {}
       }
       this.active.clear();
+      this.stopLoops();
     }
 
     _fetchBuffer(name) {
@@ -93,7 +105,90 @@
     preloadDemo(demo) {
       if (!demo?.scene?.soundFiles?.length) return;
       if (!this.ctx) return;
-      for (const name of demo.scene.soundFiles.slice(0, 90)) this._fetchBuffer(name);
+      for (const name of demo.scene.soundFiles.slice(0, 120)) this._fetchBuffer(name);
+      this._fetchBuffer('thrust.wav');
+      this._fetchBuffer('heavy_thrust.wav');
+    }
+
+    updateLoops(demo, cam, players, playing, speed = 1) {
+      if (!playing || this.muted || this.volume <= 0.001 || !this.ctx || this.ctx.state !== 'running') {
+        this.stopLoops();
+        return;
+      }
+      if (!players || !players.length || !cam?.pos) {
+        if (this._jetLoop) this._jetLoop.gain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.045);
+        return;
+      }
+      let bestGain = 0, bestPan = 0, bestHeavy = false;
+      const yaw = cam.yaw || 0;
+      const rx = Math.cos(yaw), ry = Math.sin(yaw);
+      for (const p of players) {
+        if (!p.jetting || p.dead || p.mounted) continue;
+        let g = 0, pan = 0;
+        if (cam.firstPerson && cam.focus && p.ghost === cam.focus.ghost) {
+          g = 0.42;
+          pan = 0;
+        } else {
+          const dx = p.x - cam.pos[0], dy = p.y - cam.pos[1], dz = p.z - cam.pos[2];
+          const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+          if (dist > 70) continue;
+          g = 0.42 / (1 + Math.pow(dist / 22, 1.6));
+          if (dist > 1) pan = clamp((dx * rx + dy * ry) / dist, -0.95, 0.95);
+        }
+        if (g > bestGain) {
+          bestGain = g;
+          bestPan = pan;
+          bestHeavy = (p.shape || '').toLowerCase().startsWith('h');
+        }
+      }
+      const now = this.ctx.currentTime;
+      if (bestGain < 0.02) {
+        if (this._jetLoop) this._jetLoop.gain.gain.setTargetAtTime(0, now, 0.045);
+        return;
+      }
+      let wantName = bestHeavy ? 'heavy_thrust.wav' : 'thrust.wav';
+      let buf = this.buffers.get(wantName);
+      if (buf === undefined) {
+        this._fetchBuffer(wantName);
+        if (bestHeavy) {
+          wantName = 'thrust.wav';
+          buf = this.buffers.get(wantName);
+          if (buf === undefined) this._fetchBuffer(wantName);
+        }
+      } else if (!buf && bestHeavy) {
+        wantName = 'thrust.wav';
+        buf = this.buffers.get(wantName);
+        if (buf === undefined) this._fetchBuffer(wantName);
+      }
+      if (!buf) {
+        if (this._jetLoop) this._jetLoop.gain.gain.setTargetAtTime(0, now, 0.045);
+        return;
+      }
+      if (this._jetLoop && this._jetLoop.name !== wantName) this.stopLoops();
+      if (!this._jetLoop) {
+        try {
+          const src = this.ctx.createBufferSource();
+          src.buffer = buf;
+          src.loop = true;
+          const gain = this.ctx.createGain();
+          gain.gain.setValueAtTime(0, now);
+          let pan = null;
+          if (typeof this.ctx.createStereoPanner === 'function') {
+            pan = this.ctx.createStereoPanner();
+            pan.pan.setValueAtTime(bestPan, now);
+            src.connect(gain); gain.connect(pan); pan.connect(this.master);
+          } else {
+            src.connect(gain); gain.connect(this.master);
+          }
+          src.start();
+          this._jetLoop = { name: wantName, src, gain, pan };
+        } catch {
+          return;
+        }
+      }
+      this._jetLoop.src.playbackRate.setTargetAtTime(clamp(speed, 0.5, 2.0), now, 0.05);
+      this._jetLoop.gain.gain.setTargetAtTime(clamp(bestGain, 0, 0.6), now, 0.035);
+      if (this._jetLoop.pan) this._jetLoop.pan.pan.setTargetAtTime(bestPan, now, 0.035);
     }
 
     step(demo, prevSec, curSec, cam, speed = 1) {
