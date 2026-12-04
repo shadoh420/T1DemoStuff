@@ -64,18 +64,36 @@ async function bootWasm(opId) {
   if (!wasmPromise) {
     wasmPromise = (async () => {
       emitProgress(opId, 'engine', 'Starting WebAssembly engine…', 8);
-      const dotnetUrl = new URL('_framework/dotnet.js', self.location.href).href;
+      // Always revalidate blazor.boot.json so deploys never mix cached old/new _framework files.
+      let bootHash = '';
+      const bootUrl = new URL('_framework/blazor.boot.json', self.location.href).href;
+      try {
+        const br = await fetch(bootUrl, { cache: 'no-cache' });
+        if (br.ok) {
+          const bootJson = await br.json();
+          bootHash = bootJson?.resources?.hash || '';
+        }
+      } catch {}
+      const ver = bootHash ? '?v=' + encodeURIComponent(bootHash) : '';
+      const dotnetUrl = new URL('_framework/dotnet.js' + ver, self.location.href).href;
       const mod = await import(dotnetUrl);
-      const runtime = await mod.dotnet.withDiagnosticTracing(false).create();
+      let builder = mod.dotnet.withDiagnosticTracing(false);
+      if (bootHash) {
+        builder = builder
+          .withConfigSrc(bootUrl + ver)
+          .withResourceLoader((type, name, defaultUri, integrity) => {
+            if (!defaultUri || defaultUri.includes('v=')) return null;
+            const sep = defaultUri.includes('?') ? '&' : '?';
+            return defaultUri + sep + 'v=' + encodeURIComponent(integrity || bootHash);
+          });
+      }
+      const runtime = await builder.create();
       const cfg = runtime.getConfig();
       const exports = await runtime.getAssemblyExports(cfg.mainAssemblyName);
       wasmApi = exports.WasmStudioApi;
       if (!wasmApi) throw Error('WebAssembly module did not expose WasmStudioApi.');
       return wasmApi;
-    })().catch(err => {
-      wasmPromise = null;
-      throw err;
-    });
+    })();
   }
   return wasmPromise;
 }

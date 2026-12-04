@@ -136,23 +136,30 @@
     return (words.length > 1 ? words.map(w => w[0]).join('') : (words[0] || '?').slice(0, 4)).toUpperCase();
   }
 
+  function normalizeTeam(team, teamCount) {
+    if (typeof team !== 'number' || !Number.isFinite(team)) return -1;
+    const t = team | 0;
+    if (t < 0 || t >= 8) return -1;
+    if (teamCount > 0 && t >= teamCount) return -1;
+    return t;
+  }
+
   function extractData(item) {
     if (item._heatmap2dData) return item._heatmap2dData;
     const byKey = new Map();
     const actors = item.scene?.actors || [];
-    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    const teamCount = item.scene?.teamNames?.length || 0;
+    const xs = [], ys = [];
     const includePoint = (x, y) => {
       if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-      if (x < x0) x0 = x;
-      if (x > x1) x1 = x;
-      if (y < y0) y0 = y;
-      if (y > y1) y1 = y;
+      xs.push(x); ys.push(y);
     };
 
     for (const a of actors) {
       if (a.kind !== 'Player' || !a.samples || !a.samples.length) continue;
       const samples = a.samples.filter(s => s && !((s[6] | 0) & 16));
       if (!samples.length) continue;
+      const normTeam = normalizeTeam(a.team, teamCount);
       const key = a.clientId >= 0 ? 'c:' + a.clientId : (a.name ? 'n:' + a.name.toLowerCase() : 'g:' + a.ghost);
       let entry = byKey.get(key);
       if (!entry) {
@@ -160,18 +167,20 @@
           key,
           clientId: a.clientId ?? -1,
           name: a.name || (a.clientId >= 0 ? 'Player ' + a.clientId : 'Ghost ' + a.ghost),
-          team: typeof a.team === 'number' ? a.team : -1,
+          team: normTeam,
           segments: [],
           sampleCount: 0,
         };
         byKey.set(key, entry);
-      } else if (entry.team < 0 && typeof a.team === 'number' && a.team >= 0) {
-        entry.team = a.team;
+      } else if (entry.team < 0 && normTeam >= 0) {
+        entry.team = normTeam;
       }
-      const segTeam = typeof a.team === 'number' && a.team >= 0 ? a.team : entry.team;
+      const segTeam = normTeam >= 0 ? normTeam : entry.team;
       entry.segments.push({ ghost: a.ghost, team: segTeam, samples });
       entry.sampleCount += samples.length;
-      for (const s of samples) includePoint(s[1], s[2]);
+      for (let i = 0; i < samples.length; i += Math.max(1, Math.floor(samples.length / 250))) {
+        includePoint(samples[i][1], samples[i][2]);
+      }
     }
 
     // Fallback for recordings that only carry the POV route list
@@ -193,6 +202,10 @@
       const ta = a.team >= 0 ? a.team : 99;
       const tb = b.team >= 0 ? b.team : 99;
       if (ta !== tb) return ta - tb;
+      // Named players before generic "Player <id>" ghosts in the legend
+      const aGen = /^Player \d+$/.test(a.name) ? 1 : 0;
+      const bGen = /^Player \d+$/.test(b.name) ? 1 : 0;
+      if (aGen !== bGen) return aGen - bGen;
       return a.name.localeCompare(b.name);
     });
     tracks.forEach((tr, idx) => {
@@ -201,33 +214,48 @@
       tr.teamRgb = teamColor(tr.team);
     });
 
-    // Collect relevant map structures (interiors & flag stands near player activity)
+    // Compute robust 1st–99th percentile bounds so stray observer/spawn outliers don't zoom the map way out
+    let x0 = -100, x1 = 100, y0 = -100, y1 = 100;
+    if (xs.length) {
+      xs.sort((a, b) => a - b);
+      ys.sort((a, b) => a - b);
+      const lo = Math.floor(xs.length * 0.01);
+      const hi = Math.min(xs.length - 1, Math.ceil(xs.length * 0.99));
+      x0 = xs[lo]; x1 = xs[hi];
+      y0 = ys[lo]; y1 = ys[hi];
+      const padX = Math.max(35, (x1 - x0) * 0.08);
+      const padY = Math.max(35, (y1 - y0) * 0.08);
+      x0 -= padX; x1 += padX; y0 -= padY; y1 += padY;
+    }
+
+    // Collect relevant map structures (interiors & up to 1 home flag stand per real team)
     const structures = [];
-    const flags = [];
-    if (Number.isFinite(x0) && item.scene?.statics) {
+    const flagByTeam = new Map();
+    if (xs.length && item.scene?.statics) {
       const span = Math.max(200, Math.hypot(x1 - x0, y1 - y0));
       const pad = span * 0.25;
       for (const s of item.scene.statics) {
         if (!Number.isFinite(s.x) || !Number.isFinite(s.y)) continue;
         if (s.x < x0 - pad || s.x > x1 + pad || s.y < y0 - pad || s.y > y1 + pad) continue;
+        const stTeam = normalizeTeam(s.team, teamCount);
         if (s.kind === 'Interior') {
-          structures.push({ x: s.x, y: s.y, rotZ: s.rotZ || 0, team: s.team ?? -1 });
-        } else if (/flag/i.test(s.kind || '') || /flag/i.test(s.shape || '')) {
-          flags.push({ x: s.x, y: s.y, team: s.team ?? -1, name: s.name || '' });
+          structures.push({ x: s.x, y: s.y, rotZ: s.rotZ || 0, team: stTeam });
+        } else if (stTeam >= 0 && (/flagstand/i.test(s.kind || '') || /flagstand/i.test(s.shape || ''))) {
+          if (!flagByTeam.has(stTeam)) flagByTeam.set(stTeam, { x: s.x, y: s.y, team: stTeam, name: s.name || '' });
         }
       }
     }
-    // Also pick up initial flag actor positions if no static flag stand was present
-    if (!flags.length && item.scene?.actors) {
+    if (!flagByTeam.size && item.scene?.actors) {
       for (const a of item.scene.actors) {
-        if (a.kind === 'Flag' && a.samples && a.samples.length) {
+        const ft = normalizeTeam(a.team, teamCount);
+        if (a.kind === 'Flag' && ft >= 0 && !flagByTeam.has(ft) && a.samples && a.samples.length) {
           const s = a.samples[0];
-          flags.push({ x: s[1], y: s[2], team: a.team ?? -1, name: a.name || 'Flag' });
+          flagByTeam.set(ft, { x: s[1], y: s[2], team: ft, name: a.name || 'Flag' });
         }
       }
     }
+    const flags = [...flagByTeam.values()];
 
-    if (!Number.isFinite(x0)) { x0 = -100; x1 = 100; y0 = -100; y1 = 100; }
     const data = { tracks, structures, flags, bounds: { x0, y0, x1, y1 } };
     item._heatmap2dData = data;
     return data;
