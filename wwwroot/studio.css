@@ -36,6 +36,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .transport, .strip { flex-wrap: wrap; margin: 11px 0; }
 .camera-bar { background: #1a2123; border: 1px solid #313c3e; border-radius: 5px; padding: 8px 10px; }
 .camera-bar label { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; }
+.camera-bar label[hidden] { display: none; }
 .camera-bar input[type="range"], .vol-wrap input[type="range"] { width: 84px; padding: 0; accent-color: #86cdb3; border: 0; background: transparent; }
 .vol-wrap { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; }
 .camera-bar label.chk { cursor: pointer; user-select: none; }

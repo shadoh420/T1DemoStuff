@@ -7,6 +7,7 @@
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="studio.css">
   <script defer src="backend.js"></script>
+  <script defer src="heatmap2d.js"></script>
   <script defer src="renderer3d.js"></script>
   <script defer src="audio.js"></script>
   <script defer src="studio.js"></script>
@@ -81,12 +82,31 @@
             <option value="first">1st Person (3)</option>
             <option value="free">Free Cam (4)</option>
             <option value="overview">Overview (5)</option>
-            <option value="route2d">2D Route (6)</option>
+            <option value="route2d">2D Heatmap / Route (6)</option>
           </select>
         </label>
         <label>Focus
           <select id="focusPlayer" aria-label="Focus player" disabled>
             <option value="-1">Auto player</option>
+          </select>
+        </label>
+        <label class="route2d-only" hidden>Map
+          <select id="mapStyle" aria-label="2D map style">
+            <option value="both" selected>Heatmap + Routes</option>
+            <option value="heatmap">Heatmap</option>
+            <option value="routes">Routes</option>
+          </select>
+        </label>
+        <label class="route2d-only" hidden>Color
+          <select id="mapColor" aria-label="2D heatmap color mode">
+            <option value="team" selected>By Team</option>
+            <option value="player">By Player</option>
+            <option value="heat">Density</option>
+          </select>
+        </label>
+        <label class="route2d-only" hidden>Team
+          <select id="mapTeam" aria-label="2D team filter">
+            <option value="all">All teams</option>
           </select>
         </label>
         <label class="fov-wrap">FOV <input id="fov" type="range" min="60" max="125" step="1" value="90" disabled title="Horizontal field of view (stock default 90)"></label>

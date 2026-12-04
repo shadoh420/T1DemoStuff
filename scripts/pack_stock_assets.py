@@ -28,14 +28,6 @@ BIOME_SUFFIXES = ("dml", "terrain", "world")
 VOICE_RE = re.compile(r"^(male|female)[1-5]$", re.IGNORECASE)
 
 
-def find_base_dir(tribes_path: Path) -> Path:
-    if (tribes_path / "base").is_dir():
-        return tribes_path / "base"
-    if tribes_path.is_dir():
-        return tribes_path
-    raise SystemExit(f"Error: folder not found: {tribes_path}")
-
-
 def is_selected(rel: Path, include_audio: bool, include_all: bool) -> bool:
     ext = rel.suffix.lower()
     if ext not in ARCHIVE_EXTS:
@@ -60,24 +52,55 @@ def is_selected(rel: Path, include_audio: bool, include_all: bool) -> bool:
     return False
 
 
-def collect_archives(base_dir: Path, include_audio: bool, include_all: bool) -> list[tuple[Path, str]]:
-    """Return [(source_path, rel_posix_path)], preferring .zip over .vol when both exist for a stem."""
-    chosen: dict[tuple[str, str], tuple[Path, str]] = {}
+def collect_archives(tribes_path: Path, include_audio: bool, include_all: bool, include_mods: bool) -> list[tuple[Path, str]]:
+    """Return [(source_path, rel_posix_path)], preferring base/ over mod folders and .zip over .vol."""
+    has_base = (tribes_path / "base").is_dir()
+    base_dir = tribes_path / "base" if has_base else tribes_path
+    if not base_dir.is_dir():
+        raise SystemExit(f"Error: folder not found: {tribes_path}")
+
+    chosen: dict[tuple[str, str], tuple[Path, str, int]] = {}
+
+    def add_file(src: Path, rel_posix: str, priority: int) -> None:
+        ext = src.suffix.lower()
+        dedupe_kind = "ted" if ext == ".ted" else "arc"
+        # Key by bare lowercase stem so base/ wins over duplicate mod copies and .zip wins over .vol.
+        key = (src.stem.lower(), dedupe_kind)
+        prev = chosen.get(key)
+        if prev is None:
+            chosen[key] = (src, rel_posix, priority)
+            return
+        prev_src, _, prev_prio = prev
+        if priority < prev_prio:
+            chosen[key] = (src, rel_posix, priority)
+        elif priority == prev_prio and ext == ".zip" and prev_src.suffix.lower() == ".vol":
+            chosen[key] = (src, rel_posix, priority)
+
     for src in sorted(base_dir.rglob("*")):
         if not src.is_file():
             continue
         rel = src.relative_to(base_dir)
         if not is_selected(rel, include_audio=include_audio, include_all=include_all):
             continue
-        rel_posix = rel.as_posix()
-        ext = rel.suffix.lower()
-        # Deduplicate .vol vs .zip for the same folder+stem (keep .ted separate from map .vol/.zip).
-        dedupe_kind = "ted" if ext == ".ted" else "arc"
-        key = (rel.parent.as_posix().lower() + "/" + rel.stem.lower(), dedupe_kind)
-        prev = chosen.get(key)
-        if prev is None or (ext == ".zip" and prev[0].suffix.lower() == ".vol"):
-            chosen[key] = (src, rel_posix)
-    return sorted(chosen.values(), key=lambda item: item[1].lower())
+        add_file(src, rel.as_posix(), priority=0)
+
+    if include_mods and has_base:
+        # Include sibling mod/map-pack folders (lt, dox, balanced, opencall*, etc.) matching TribesGameFiles.cs.
+        skip_dirs = {"base", "config", "plugins", "recordings", "serverlogs", "stats", "temp"}
+        for child in sorted(tribes_path.iterdir(), key=lambda p: p.name.lower()):
+            if not child.is_dir() or child.name.lower() in skip_dirs:
+                continue
+            for src in sorted(child.rglob("*")):
+                if not src.is_file() or src.suffix.lower() not in ARCHIVE_EXTS:
+                    continue
+                if not include_audio:
+                    stem = src.stem.lower()
+                    if stem == "sound" or VOICE_RE.match(stem):
+                        continue
+                rel = src.relative_to(tribes_path)
+                add_file(src, rel.as_posix(), priority=1)
+
+    return sorted(((src, rel) for src, rel, _ in chosen.values()), key=lambda item: item[1].lower())
 
 
 def build_manifest(rel_paths: list[str], label: str) -> str:
@@ -111,6 +134,7 @@ def main() -> int:
     parser.add_argument("--manifest-only", type=Path, help="Generate assets-manifest.json inside an existing base/ directory")
     parser.add_argument("--label", default="Stock Tribes 1", help="Display label stored in assets-manifest.json")
     parser.add_argument("--no-audio", action="store_true", help="Exclude sound and voice archives")
+    parser.add_argument("--base-only", action="store_true", help="Pack only base/ and skip sibling mod folders (lt, dox, opencall, etc.)")
     parser.add_argument("--all", dest="include_all", action="store_true", help="Include every .vol/.zip/.ted in base/")
     args = parser.parse_args()
 
@@ -120,10 +144,9 @@ def main() -> int:
     if not args.tribes or (not args.out and not args.out_dir):
         parser.error("Provide --tribes along with --out and/or --out-dir (or use --manifest-only DIR).")
 
-    base_dir = find_base_dir(args.tribes)
-    items = collect_archives(base_dir, include_audio=not args.no_audio, include_all=args.include_all)
+    items = collect_archives(args.tribes, include_audio=not args.no_audio, include_all=args.include_all, include_mods=not args.base_only)
     if not items:
-        raise SystemExit(f"Error: no matching .vol, .zip, or .ted archives found under {base_dir}")
+        raise SystemExit(f"Error: no matching .vol, .zip, or .ted archives found under {args.tribes}")
 
     rel_paths = [rel for _, rel in items]
     manifest_text = build_manifest(rel_paths, args.label)

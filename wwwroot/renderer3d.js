@@ -867,7 +867,7 @@
       this._texInFlight = 0;
       this._translucentDraws = [];
       this._loadToken = 0;
-      this.assetStats = { active: false, terrain: false, interiors: 0, shapes: 0, textures: 0, loading: false };
+      this.assetStats = { active: false, terrain: false, missingTerrain: '', interiors: 0, shapes: 0, textures: 0, loading: false };
 
       this._fallbackDemo = null;
       this._groundZ = 0;
@@ -1021,7 +1021,7 @@
       this._pendingTextures.clear();
       this._texQueue.length = 0;
       this._sessionKey = null;
-      this.assetStats = { active: false, terrain: false, interiors: 0, shapes: 0, textures: 0, loading: false };
+      this.assetStats = { active: false, terrain: false, missingTerrain: '', interiors: 0, shapes: 0, textures: 0, loading: false };
     }
 
     _uploadBatches(batches) {
@@ -1238,8 +1238,17 @@
                 for (const b of uploaded) this._queueTexture(b.texName, '', apiKey, token, onUpdate, true);
                 if (onUpdate) onUpdate();
               }
+            } else if (token === this._loadToken) {
+              const bare = String(sc.terrain.ted).replace(/\\/g, '/').split('/').pop() || sc.terrain.ted;
+              this.assetStats.missingTerrain = bare.replace(/\.[^.]+$/, '') + '.ted';
+              if (onUpdate) onUpdate();
             }
-          } catch {}
+          } catch {
+            if (token === this._loadToken) {
+              const bare = String(sc.terrain.ted).replace(/\\/g, '/').split('/').pop() || sc.terrain.ted;
+              this.assetStats.missingTerrain = bare.replace(/\.[^.]+$/, '') + '.ted';
+            }
+          }
         }
 
         const tasks = [];

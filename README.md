@@ -34,7 +34,7 @@ Drop one or more `.rec` files onto the page. When a local Tribes installation is
 - **1st Person (`3`)** — eye-level POV of any player chosen in the **Focus** dropdown.
 - **Free Cam (`4`)** — fly freely through the match: `WASD` (or arrows) to move, `Space`/`E` up, `Q`/`C` down, `Shift` fast, `Alt` slow, drag to look, scroll to dolly.
 - **Overview (`5`)** — tactical 3D orbit camera centered on the action. Drag to orbit, scroll to zoom.
-- **2D Route (`6`)** — top-down recorded player route map.
+- **2D Heatmap / Route (`6`)** — top-down match heatmap and player routes with **By Team**, **By Player**, and **Density** color modes, team/player filtering, map structures, flag markers, and live playhead positions.
 - Press `C` to cycle camera modes, `Space` to play/pause, `M` to mute/unmute, `[` / `]` to set clip in/out, and `Left`/`Right` to jump ±5 seconds.
 - Press `B` (or **◀ Panel**) to collapse the side panel; the choice is remembered. Press `F` (or **Fullscreen**) for fullscreen playback with an auto-hiding transport bar; `Esc` or `F` exits.
 - Players play their stock DTS sequences from the recorded state (run, side, back, jet, fall, crouch, death, piloting), weapons play activation/spin/fire/reload, and jetting armors show their stock `lflame`/`mflame`/`hflame` with exhaust smoke. The first-person weapon is mounted at the armor's hand node relative to its eye, as the game does.

@@ -108,6 +108,14 @@ function populateFocusPlayers(item) {
     }
   }
   renderer3d.focusClient = -1;
+  const teamSel = el('mapTeam');
+  if (teamSel) {
+    teamSel.replaceChildren(new Option('All teams', 'all'));
+    const names = item?.scene?.teamNames || [];
+    names.forEach((name, idx) => teamSel.add(new Option(name || `Team ${idx}`, String(idx))));
+    teamSel.value = 'all';
+  }
+  if (window.Heatmap2D) Heatmap2D.invalidate();
 }
 
 function usingVideo() { return !!(demo?.url && preferVideo); }
@@ -145,6 +153,7 @@ function mediaView() {
   const modeLabels = { recorded: '3D · Recorded', third: '3D · 3rd Person', first: '3D · 1st Person', free: '3D · Free Cam', overview: '3D · Overview', route2d: '2D Player route' };
   el('view').textContent = showVid ? 'Video capture' : (modeLabels[el('camMode').value] || '3D Replay');
   el('offset').disabled = !(demo?.url);
+  for (const node of document.querySelectorAll('.route2d-only')) node.hidden = !show2d;
   updateExportControls();
   renderCurrentView();
 }
@@ -181,39 +190,45 @@ function select(item) {
   if (has3d) {
     renderer3d.loadDemoAssets(item, key, () => { if (demo === item) renderCurrentView(); }, (done, total, fileName) => {
       if (demo === item && total > 0 && done < total) say(`Downloading Tribes assets (${done + 1}/${total}): ${fileName}`);
-      else if (demo === item && done === total) say(item.warning || 'Switch cameras (1–6) or select an event to inspect.');
+    }).then(() => {
+      if (demo !== item) return;
+      if (renderer3d.assetStats.missingTerrain) {
+        const miss = renderer3d.assetStats.missingTerrain;
+        say(`Map terrain "${miss}" was not found in the loaded archives. ${StudioBackend.isWeb ? 'Drop ' + miss + ' (and its .zip/.vol) onto the page or click Assets to load a local folder.' : 'Point Tribes assets to the folder containing ' + miss + '.'}`, true);
+      } else if (!item.warning) {
+        say('Switch cameras (1–6) or select an event to inspect.');
+      }
     });
   }
   say(item.warning || (has3d ? (StudioBackend.isWeb ? 'Loading 3D map assets… Switch cameras (1–6) or select an event.' : 'Switch cameras (1–6) or select an event to mark & export a clip.') : item.route.length ? 'Select an event to mark a clip.' : 'No player positions in this recording.' + (StudioBackend.isWeb ? '' : ' Use Play in Tribes for the game view.')), !!item.warning);
 }
 
-function draw2D(targetCtx = ctx, w = canvas.width, h = canvas.height, item = demo, atSec = position) {
-  targetCtx.fillStyle = '#101819'; targetCtx.fillRect(0, 0, w, h);
-  targetCtx.strokeStyle = '#233032'; targetCtx.beginPath();
-  for (let x = 0; x < w; x += 40) { targetCtx.moveTo(x, 0); targetCtx.lineTo(x, h); }
-  for (let y = 0; y < h; y += 40) { targetCtx.moveTo(0, y); targetCtx.lineTo(w, y); }
-  targetCtx.stroke();
-  if (!item || !item.route.length) {
-    targetCtx.fillStyle = '#94aaa4'; targetCtx.font = '19px Segoe UI'; targetCtx.textAlign = 'center';
-    targetCtx.fillText(item ? 'No player positions in this recording' : 'Drop a .rec file to inspect its route', w / 2, h / 2);
+function draw2D(targetCtx = ctx, w = null, h = null, item = demo, atSec = position) {
+  const isLive = targetCtx === ctx && w === null && h === null;
+  let drawW = w ?? canvas.width;
+  let drawH = h ?? canvas.height;
+  let dpr = 1;
+  if (isLive) {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cw = Math.max(320, Math.round(canvas.clientWidth || 960));
+    const ch = Math.max(200, Math.round(canvas.clientHeight || 460));
+    const bw = Math.round(cw * dpr), bh = Math.round(ch * dpr);
+    if (canvas.width !== bw || canvas.height !== bh) { canvas.width = bw; canvas.height = bh; }
+    targetCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    drawW = cw; drawH = ch;
+  }
+  if (window.Heatmap2D) {
+    Heatmap2D.render(targetCtx, drawW, drawH, item, atSec, {
+      mapStyle: el('mapStyle')?.value || 'both',
+      colorMode: el('mapColor')?.value || 'team',
+      focusClient: Number(el('focusPlayer')?.value ?? -1),
+      teamFilter: el('mapTeam')?.value || 'all',
+      showLabels: el('showLabels')?.checked !== false,
+      dpr
+    });
     return;
   }
-  const points = item.route;
-  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (const p of points) { x0 = Math.min(x0, p.x); x1 = Math.max(x1, p.x); y0 = Math.min(y0, p.y); y1 = Math.max(y1, p.y); }
-  const scale = Math.min((w - 70) / Math.max(1, x1 - x0), (h - 70) / Math.max(1, y1 - y0));
-  const xy = p => [w / 2 + (p.x - (x0 + x1) / 2) * scale, h / 2 - (p.y - (y0 + y1) / 2) * scale];
-  targetCtx.beginPath();
-  points.forEach((p, i) => {
-    const [x, y] = xy(p), prev = points[i - 1];
-    if (!prev || p.ms - prev.ms > 1250 || prev.ghost !== p.ghost) targetCtx.moveTo(x, y); else targetCtx.lineTo(x, y);
-  });
-  targetCtx.strokeStyle = '#406d62'; targetCtx.lineWidth = 2; targetCtx.stroke();
-  let lo = 0, hi = points.length;
-  while (lo < hi) { const mid = (lo + hi) >> 1; if (points[mid].ms <= atSec * 1000) lo = mid + 1; else hi = mid; }
-  const p = points[lo - 1];
-  if (!p || atSec * 1000 - p.ms > 1250) return;
-  const [x, y] = xy(p); targetCtx.beginPath(); targetCtx.arc(x, y, 6, 0, 2 * Math.PI); targetCtx.fillStyle = '#adf3d9'; targetCtx.fill();
+  targetCtx.fillStyle = '#101819'; targetCtx.fillRect(0, 0, drawW, drawH);
 }
 
 function renderCurrentView() {
@@ -373,6 +388,9 @@ function setCamMode(mode) {
 
 el('camMode').onchange = () => setCamMode(el('camMode').value);
 el('focusPlayer').onchange = () => { renderer3d.focusClient = Number(el('focusPlayer').value); renderCurrentView(); };
+el('mapStyle').onchange = () => { if (isRoute2D()) renderCurrentView(); };
+el('mapColor').onchange = () => { if (isRoute2D()) renderCurrentView(); };
+el('mapTeam').onchange = () => { if (isRoute2D()) renderCurrentView(); };
 el('fov').oninput = () => { renderer3d.fov = Number(el('fov').value); renderCurrentView(); };
 el('resetCam').onclick = () => { if (!demo) return; renderer3d.resetCamera(demo); renderCurrentView(); };
 el('showHud').onchange = () => { renderer3d.showHud = el('showHud').checked; renderCurrentView(); };
