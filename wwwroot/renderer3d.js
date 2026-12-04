@@ -832,6 +832,7 @@
       try { this.gpu = createGlContext(glCanvas); } catch { this.gpu = null; }
       this.mode = 'recorded';
       this.focusClient = -1;
+      this.focusTarget = '';
       this.fov = 90;
       this.showLabels = true;
       this.showHud = true;
@@ -1422,7 +1423,11 @@
     _resolveCamera(demo, ms, players, vehicles, ctrl) {
       let focus = null;
       let focusVeh = null;
-      if (this.focusClient >= 0) {
+      if (this.focusTarget && this.focusTarget.startsWith('name:')) {
+        const want = this.focusTarget.slice(5);
+        focus = players.find(p => (p.name || '').trim().toLowerCase() === want && !p.dead)
+          || players.find(p => (p.name || '').trim().toLowerCase() === want) || null;
+      } else if (this.focusClient >= 0) {
         focus = players.find(p => p.clientId === this.focusClient && !p.dead) || players.find(p => p.clientId === this.focusClient) || null;
       }
       if (!focus && ctrl) {

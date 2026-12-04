@@ -160,13 +160,18 @@
       const samples = a.samples.filter(s => s && !((s[6] | 0) & 16));
       if (!samples.length) continue;
       const normTeam = normalizeTeam(a.team, teamCount);
-      const key = a.clientId >= 0 ? 'c:' + a.clientId : (a.name ? 'n:' + a.name.toLowerCase() : 'g:' + a.ghost);
+      const rawName = (a.name || '').trim();
+      const isGeneric = !rawName || /^Player \d+$/i.test(rawName);
+      // Group named players by name so reconnects across reused clientIds merge cleanly without colliding.
+      const key = !isGeneric
+        ? 'n:' + rawName.toLowerCase()
+        : (a.clientId >= 0 ? 'c:' + a.clientId : 'g:' + a.ghost);
       let entry = byKey.get(key);
       if (!entry) {
         entry = {
           key,
           clientId: a.clientId ?? -1,
-          name: a.name || (a.clientId >= 0 ? 'Player ' + a.clientId : 'Ghost ' + a.ghost),
+          name: rawName || (a.clientId >= 0 ? 'Player ' + a.clientId : 'Ghost ' + a.ghost),
           team: normTeam,
           segments: [],
           sampleCount: 0,
@@ -682,10 +687,22 @@
     ctx.restore();
   }
 
+  function matchesFocus(tr, focusTarget, focusClient) {
+    if (focusTarget && focusTarget !== '-1') {
+      if (focusTarget.startsWith('name:')) return (tr.name || '').trim().toLowerCase() === focusTarget.slice(5);
+      const num = Number(focusTarget);
+      if (Number.isFinite(num) && num >= 0) return tr.clientId === num;
+    }
+    if (focusClient >= 0) return tr.clientId === focusClient;
+    return false;
+  }
+
   function render(targetCtx, w, h, item, atSec, opts = {}) {
     const mapStyle = opts.mapStyle || 'both';
     const colorMode = opts.colorMode || 'team';
+    const focusTarget = typeof opts.focusTarget === 'string' ? opts.focusTarget : '';
     const focusClient = typeof opts.focusClient === 'number' ? opts.focusClient : -1;
+    const hasFocus = (focusTarget && focusTarget !== '-1') || focusClient >= 0;
     const teamFilter = opts.teamFilter ?? 'all';
     const showLabels = opts.showLabels !== false;
 
@@ -713,7 +730,7 @@
     }
 
     const filtered = data.tracks.filter(tr => {
-      if (focusClient >= 0 && tr.clientId !== focusClient) return false;
+      if (hasFocus && !matchesFocus(tr, focusTarget, focusClient)) return false;
       if (teamFilter !== 'all') {
         const want = Number(teamFilter);
         if (!tr.segments.some(seg => seg.team === want)) return false;
@@ -723,7 +740,7 @@
 
     const activeTracks = filtered.length ? filtered : data.tracks;
     const dpr = opts.dpr || 1;
-    const cacheKey = `${item.file?.name || ''}|${item.duration}|${w}x${h}@${dpr}|${mapStyle}|${colorMode}|${focusClient}|${teamFilter}`;
+    const cacheKey = `${item.file?.name || ''}|${item.duration}|${w}x${h}@${dpr}|${mapStyle}|${colorMode}|${focusTarget || focusClient}|${teamFilter}`;
     if (!bgCache || bgCache.key !== cacheKey) {
       const built = buildBackground(item, data, activeTracks, w, h, { mapStyle, colorMode, teamFilter, dpr });
       bgCache = { key: cacheKey, ...built };
@@ -741,7 +758,7 @@
       if (!st) continue;
       const [px, py] = toScreen(st.x, st.y);
       const rgb = colorMode === 'player' ? tr.playerRgb : teamColor(st.team);
-      const isFocused = focusClient >= 0 && tr.clientId === focusClient;
+      const isFocused = hasFocus && matchesFocus(tr, focusTarget, focusClient);
 
       if (st.dead) {
         targetCtx.strokeStyle = rgbCss(rgb, 0.75);

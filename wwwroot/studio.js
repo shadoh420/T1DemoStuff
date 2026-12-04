@@ -125,27 +125,55 @@ function pause() { playing = false; renderer3d.isPlaying = false; video.pause();
 function populateFocusPlayers(item) {
   const sel = el('focusPlayer');
   sel.replaceChildren(new Option('Auto player', '-1'));
-  const seen = new Set();
-  const players = item?.scene?.players || [];
-  for (const p of players) {
-    if (seen.has(p.id)) continue;
-    seen.add(p.id);
-    const teamTag = p.team >= 0 ? ` [T${p.team}]` : '';
-    sel.add(new Option(p.name + teamTag, String(p.id)));
+  const teamNames = item?.scene?.teamNames || [];
+  const multiTeam = teamNames.length > 1;
+  const normTeam = t => (typeof t === 'number' && t >= 0 && t < 8 && (!teamNames.length || t < teamNames.length)) ? t : -1;
+  const byName = new Map(); // lowerName -> { name, team, samples }
+  const unnamed = new Map(); // clientId -> { name, team, samples }
+
+  for (const a of item?.scene?.actors || []) {
+    if (a.kind !== 'Player' || !a.samples?.length) continue;
+    const rawName = (a.name || '').trim();
+    const isGeneric = !rawName || /^Player \d+$/i.test(rawName);
+    const t = normTeam(a.team);
+    if (!isGeneric) {
+      const key = rawName.toLowerCase();
+      const prev = byName.get(key);
+      if (!prev) byName.set(key, { name: rawName, team: t, samples: a.samples.length });
+      else {
+        if (prev.team < 0 && t >= 0) prev.team = t;
+        prev.samples += a.samples.length;
+      }
+    } else if (a.clientId >= 0) {
+      const prev = unnamed.get(a.clientId);
+      if (!prev) unnamed.set(a.clientId, { id: a.clientId, name: rawName || ('Player ' + a.clientId), team: t, samples: a.samples.length });
+      else prev.samples += a.samples.length;
+    }
   }
-  if (item?.scene?.actors) {
-    for (const a of item.scene.actors) {
-      if (a.kind !== 'Player' || a.clientId < 0 || seen.has(a.clientId)) continue;
-      seen.add(a.clientId);
-      sel.add(new Option(a.name, String(a.clientId)));
+
+  const list = [...byName.values()];
+  list.sort((a, b) => {
+    const ta = a.team >= 0 ? a.team : 99;
+    const tb = b.team >= 0 ? b.team : 99;
+    if (ta !== tb) return ta - tb;
+    return a.name.localeCompare(b.name);
+  });
+  for (const p of list) {
+    const tag = multiTeam && p.team >= 0 && teamNames[p.team] ? ` [${teamTag(teamNames[p.team])}]` : '';
+    sel.add(new Option(p.name + tag, 'name:' + p.name.toLowerCase()));
+  }
+  if (!list.length) {
+    for (const p of unnamed.values()) {
+      const tag = multiTeam && p.team >= 0 && teamNames[p.team] ? ` [${teamTag(teamNames[p.team])}]` : '';
+      sel.add(new Option(p.name + tag, String(p.id)));
     }
   }
   renderer3d.focusClient = -1;
+  renderer3d.focusTarget = '';
   const teamSel = el('mapTeam');
   if (teamSel) {
     teamSel.replaceChildren(new Option('All teams', 'all'));
-    const names = item?.scene?.teamNames || [];
-    names.forEach((name, idx) => teamSel.add(new Option(name || `Team ${idx}`, String(idx))));
+    teamNames.forEach((name, idx) => teamSel.add(new Option(name || `Team ${idx}`, String(idx))));
     teamSel.value = 'all';
   }
   if (window.Heatmap2D) Heatmap2D.invalidate();
@@ -260,7 +288,7 @@ function draw2D(targetCtx = ctx, w = null, h = null, item = demo, atSec = positi
     Heatmap2D.render(targetCtx, drawW, drawH, item, atSec, {
       mapStyle: el('mapStyle')?.value || 'both',
       colorMode: el('mapColor')?.value || 'team',
-      focusClient: Number(el('focusPlayer')?.value ?? -1),
+      focusTarget: el('focusPlayer')?.value || '-1',
       teamFilter: el('mapTeam')?.value || 'all',
       showLabels: el('showLabels')?.checked !== false,
       dpr
@@ -426,7 +454,38 @@ function setCamMode(mode) {
 }
 
 el('camMode').onchange = () => setCamMode(el('camMode').value);
-el('focusPlayer').onchange = () => { renderer3d.focusClient = Number(el('focusPlayer').value); renderCurrentView(); };
+el('focusPlayer').onchange = () => {
+  const val = el('focusPlayer').value || '-1';
+  if (val.startsWith('name:')) {
+    renderer3d.focusTarget = val;
+    renderer3d.focusClient = -1;
+  } else {
+    renderer3d.focusTarget = '';
+    renderer3d.focusClient = Number(val);
+  }
+  // Picking a specific player while in Recorded or Free Cam jumps straight to their 1st Person view.
+  if (val !== '-1' && (el('camMode').value === 'recorded' || el('camMode').value === 'free')) {
+    setCamMode('first');
+  } else {
+    renderCurrentView();
+  }
+  if (val.startsWith('name:') && demo && !isRoute2D()) {
+    const want = val.slice(5);
+    const curName = (renderer3d.lastCam?.focus?.name || '').trim().toLowerCase();
+    if (curName !== want) {
+      const ms = position * 1000;
+      let nearest = null, bestDist = Infinity;
+      for (const a of demo.scene?.actors || []) {
+        if (a.kind !== 'Player' || (a.name || '').trim().toLowerCase() !== want || !a.samples?.length) continue;
+        const t0 = a.samples[0][0], t1 = a.samples[a.samples.length - 1][0];
+        const d = ms < t0 ? t0 - ms : ms > t1 ? ms - t1 : 0;
+        if (d < bestDist) { bestDist = d; nearest = ms < t0 ? t0 : t1; }
+      }
+      const label = el('focusPlayer').selectedOptions[0]?.textContent || want;
+      if (nearest !== null) say(`${label} is out of recording scope at ${clock(position)} (nearest visible at ${clock(nearest / 1000)}).`);
+    }
+  }
+};
 el('mapStyle').onchange = () => { if (isRoute2D()) renderCurrentView(); };
 el('mapColor').onchange = () => { if (isRoute2D()) renderCurrentView(); };
 el('mapTeam').onchange = () => { if (isRoute2D()) renderCurrentView(); };
