@@ -1,44 +1,554 @@
 using ArenaPrototype.MapCompatibility.Tribes.Wire;
 using System.Text.RegularExpressions;
 
-record Mark(uint Ms, string Kind, string Text);
+record Mark(uint Ms, string Kind, string Text, int MsgType = -1, int Team = -1, bool Pov = false);
 record Point(uint Ms, float X, float Y, float Z, int Ghost);
-record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string Warning, List<Mark> Marks, List<Point> Route)
+record ScenePlayer(int Id, string Name, int Team, string Skin);
+record SceneStatic(int Ghost, string Kind, string Name, string Shape, int Team, float X, float Y, float Z, float RotX, float RotY, float RotZ, uint StartMs, uint EndMs);
+record SceneActor(int Ghost, string Kind, string Class, string Shape, string Skin, int ClientId, int Team, string Name, List<double[]> Samples);
+record SceneTerrain(string Ted, float OriginX, float OriginY, float VisibleDistance, float HazeDistance);
+record SceneSun(float Azimuth, float Incidence, float[] Intensity, float[] Ambient);
+record DemoScene(
+    List<ScenePlayer> Players,
+    List<SceneStatic> Statics,
+    List<SceneActor> Actors,
+    List<double[]> Controls,
+    float[] SkyColor,
+    float[] HazeColor,
+    float[] Bounds,
+    List<string> Volumes,
+    string Palette,
+    SceneTerrain Terrain,
+    string SkyDml,
+    SceneSun Sun,
+    List<string> WeaponShapes,
+    List<string> SoundFiles,
+    List<double[]> Sounds,
+    List<string> WeaponNames,
+    List<float[]> WeaponMounts,
+    List<string> PackShapes,
+    List<string> PackNames,
+    List<float[]> PackMounts,
+    List<string> EffectShapes,
+    List<double[]> HudSamples,
+    List<string> TeamNames,
+    List<double[]> TeamScores,
+    List<double[]> Explosions,
+    float Gravity);
+
+record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string Warning, List<Mark> Marks, List<Point> Route, DemoScene Scene, DemoInfo Info)
 {
+    static double R2(double v) => double.IsFinite(v) ? Math.Round(v, 2) : 0;
+    static double R3(double v) => double.IsFinite(v) ? Math.Round(v, 3) : 0;
+    // Not trimmed at the end: a message may end in a player name with a trailing space ("Sorry Friend ").
+    static string StripWave(string text) => Regex.Replace(text, @"\s*~w[A-Za-z0-9_.\-/]+", "").TrimStart();
+    static bool Sane(float x, float y, float z) =>
+        float.IsFinite(x) && float.IsFinite(y) && float.IsFinite(z) &&
+        Math.Abs(x) < 1e6f && Math.Abs(y) < 1e6f && Math.Abs(z) < 1e6f;
+    static float[] ValidColor(float[] c) =>
+        c != null && c.Length == 3 && c.All(v => float.IsFinite(v) && v >= 0f && v <= 1f) ? c : null;
+
+    sealed class ActorTrack
+    {
+        public SceneActor Actor;
+        public float LastX, LastY, LastZ, LastYaw, LastPitch;
+        public float LastVX, LastVY, LastVZ;
+        public float RecvVX, RecvVY, RecvVZ;   // Mine: last velocity the server sent, and when
+        public uint RecvMs;
+        public long RestSeenMs = -1;            // Mine: when "at rest" arrived ahead of its position
+        public uint LastMs;
+        public int LastFlags = -1;
+        public int LastWeapon = -2;
+        public int LastPack = -2;
+        public int LastVersion = -1;
+        public bool HasSample;
+    }
+
     public static DemoIndex Read(byte[] bytes)
     {
         var rec = TribesRecording.Parse(bytes);
         if (rec.Packets.Count == 0 && rec.Moves.Count == 0)
             throw new InvalidDataException("This recording contains no packets or moves.");
-        var stream = new TribesClientStream(rec.VersionMinor > 0);
+        var stream = new TribesClientStream((int)rec.VersionMinor);
+        // Hand grenades, launcher grenades and mortars fall at the mission's gravity (the terrain container's),
+        // 20 m/s² by default: measured from each launch against the server's later position corrections
+        // (medians 20.0-20.4 over three demos).
+        float Gravity = -20f;
         var marks = new List<Mark>();
         var route = new List<Point>();
+        var actors = new List<SceneActor>();
+        var activeActors = new Dictionary<TribesGhost, ActorTrack>();
+        var activeStatics = new Dictionary<TribesGhost, SceneStatic>();
+        var allStatics = new List<SceneStatic>();
+        var controls = new List<double[]>();
+        var volumes = new List<string>();
+        var volumeSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var weaponShapes = new List<string>();
+        var weaponNames = new List<string>();
+        var weaponMounts = new List<float[]>();
+        var weaponIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var packShapes = new List<string>();
+        var packNames = new List<string>();
+        var packMounts = new List<float[]>();
+        var packIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var hudSamples = new List<double[]>();
+        var teamScores = new List<double[]>();
         uint time = 0;
+        var lastTeamScores = new Dictionary<int, int>();
+        var lastServerScores = new Dictionary<int, int>();
+        var serverRiseMs = new Dictionary<int, uint>();
+        int lastMissionResets = 0;
+        void SyncMissionReset()
+        {
+            if (stream.MissionResets == lastMissionResets) return;
+            lastMissionResets = stream.MissionResets;
+            lastTeamScores.Clear();
+            lastServerScores.Clear();
+            serverRiseMs.Clear();
+        }
+        var lastCapMs = -10000L;
+        var recentDeaths = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
+        // Each victim's latest Kill mark: a stock death message and a stats mod's KillTrak name the same kill.
+        var killMarks = new Dictionary<string, (uint Ms, int Index, bool Stock)>(StringComparer.OrdinalIgnoreCase);
+        // A packet that fails to decode takes back its marks, and the kill marks that pointed at them.
+        void DropMarksFrom(int start)
+        {
+            marks.RemoveRange(start, marks.Count - start);
+            foreach (var k in killMarks.Where(kv => kv.Value.Index >= start).Select(kv => kv.Key).ToList()) killMarks.Remove(k);
+        }
+        // The recording client's own slot (the file header's manager id, OpenTribes Demo.ClientId).
+        int povId = (int)rec.ManagerId;
+        var info = new DemoInfoBuilder(stream, povId, $"{rec.VersionMajor}.{rec.VersionMinor}" + (rec.VersionMinor > 0 ? " (recorded by a 1.40 or later client)" : " (recorded by a 1.11 or earlier client)"));
+        void RecordTeamScore(int teamId, int score, bool fromServer = false)
+        {
+            if (teamId < 0 || teamId > 7) return;
+            if (!lastTeamScores.TryGetValue(teamId, out int prev) || prev != score)
+            {
+                lastTeamScores[teamId] = score;
+                teamScores.Add(new[] { (double)time, teamId, score });
+                info.OnTeamScore(teamId, score, fromServer);
+            }
+            else if (fromServer && score != 0) info.OnTeamScore(teamId, score, true);
+        }
+        int FindTeamByName(string name)
+        {
+            foreach (var kv in stream.Teams)
+                if (!string.IsNullOrWhiteSpace(kv.Value.Name) &&
+                    kv.Value.Name.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase))
+                    return kv.Key;
+            return -1;
+        }
+        string PovName() => stream.Players.TryGetValue(povId, out var me) && !string.IsNullOrWhiteSpace(me.Name) ? me.Name : null;
+        int PovTeam() => stream.Players.TryGetValue(povId, out var me) ? me.Team : -1;
+        bool IsPovName(string name) => name.Equals("You", StringComparison.OrdinalIgnoreCase) ||
+            (PovName() is { } pn && pn.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase));
+        var deathMarks = new List<(int Index, string Victim)>();
+        int pairedDeaths = 0;
+        long lastRoundMs = -10000;
+        // Arena and other round games announce "Intensive has won the game" (as chat or a centre print).
+        void RoundWin(string plain)
+        {
+            var win = Regex.Match(plain, @"^(.+?) (?:has won|wins) the (?:game|round|match)\b");
+            if (!win.Success || (long)time - lastRoundMs < 3000) return;
+            lastRoundMs = time;
+            int wt = info.OnRoundWin(win.Groups[1].Value);
+            marks.Add(new(time, "Round", plain, -1, wt, wt >= 0 && wt == PovTeam()));
+        }
+        // A death no stock death message explains: a mod's own wording. Pair it with the message near it
+        // that names the victim and one other player. Run 600 ms after the death, so both sides have arrived.
+        void PairDeath((int Index, string Victim) d)
+        {
+            var (di, victim) = d;
+            var death = marks[di];
+            int lo = Math.Max(0, di - 200), hi = Math.Min(marks.Count, di + 200); // ponytail: marks follow packet order, ±200 covers ±600 ms
+            for (int j = lo; j < hi; j++)
+                if (Math.Abs((long)marks[j].Ms - death.Ms) <= 600 && marks[j].MsgType == 0 && info.IsDeathText(marks[j].Ms, StripWave(marks[j].Text), victim))
+                {
+                    // A stock message for this victim explains the death; one for someone else does not.
+                    if (death.Pov) marks[di] = death with { Text = StripWave(marks[j].Text) };
+                    return;
+                }
+            var names = stream.Players.Values.Select(p => p.Name).Where(n => !string.IsNullOrWhiteSpace(n) && n.Length > 1 && n != victim)
+                .Distinct().OrderByDescending(n => n.Length).ToList();
+            for (int j = lo; j < hi; j++)
+            {
+                var m = marks[j];
+                if (Math.Abs((long)m.Ms - death.Ms) > 600 || m.MsgType != 0 || m.Kind != "Message" || !m.Text.Contains(victim, StringComparison.Ordinal)) continue;
+                if (info.IsDeathText(m.Ms, StripWave(m.Text), null)) continue; // someone else's stock death message, not mod wording
+                string rest = m.Text.Replace(victim, "\u0001", StringComparison.Ordinal);
+                string killer = names.FirstOrDefault(n => rest.Contains(n, StringComparison.Ordinal));
+                if (killer == null) continue;
+                string text = StripWave(m.Text);
+                marks.Add(new(m.Ms, "Kill", text, -1, FindPlayerTeamByName(killer), IsPovName(killer)));
+                info.OnOtherKill(killer, victim);
+                if (death.Pov) marks[di] = death with { Text = text };
+                return;
+            }
+        }
+        int FindPlayerTeamByName(string name)
+        {
+            if (name.Equals("You", StringComparison.OrdinalIgnoreCase)) return PovTeam();
+            foreach (var kv in stream.Players)
+                if (!string.IsNullOrWhiteSpace(kv.Value.Name) &&
+                    kv.Value.Name.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase))
+                    return kv.Value.Team;
+            return -1;
+        }
+        void IncrementTeamCap(int teamId)
+        {
+            if (teamId < 0 || teamId > 7) return;
+            SyncMissionReset();
+            if (serverRiseMs.Remove(teamId, out uint riseMs) && time - riseMs <= 600) return;
+            int next = (lastTeamScores.TryGetValue(teamId, out int cur) ? cur : 0) + 1;
+            RecordTeamScore(teamId, next);
+        }
+        var explosions = new List<double[]>();
+        double[] lastHud = null;
+        int localFireSeq = 0;
+        var soundFiles = new List<string>();
+        var soundFileIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var sounds = new List<double[]>();
+        var playerFireCounts = new Dictionary<TribesGhost, int[]>();
+        var explodedProjectiles = new HashSet<TribesGhost>();
+        string palette = null;
+        string skyDml = null;
+        SceneTerrain terrain = null;
+        SceneSun sun = null;
+        float[] skyColor = null, hazeColor = null;
+        float minX = float.PositiveInfinity, minY = float.PositiveInfinity, minZ = float.PositiveInfinity;
+        float maxX = float.NegativeInfinity, maxY = float.NegativeInfinity, maxZ = float.NegativeInfinity;
+
+        void ExpandBounds(float x, float y, float z)
+        {
+            if (!Sane(x, y, z)) return;
+            if (x < minX) minX = x; if (x > maxX) maxX = x;
+            if (y < minY) minY = y; if (y > maxY) maxY = y;
+            if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+        }
+        int WeaponShapeId(TribesGhost g)
+        {
+            if (g?.Player == null) return -1;
+            int itemType = g.Player.Images[0].Type;
+            if (itemType < 0 || !stream.Items.TryGetValue(itemType, out var item) || item.Image < 0) return -1;
+            if (!stream.DataShapes.TryGetValue((6, item.Image), out var shape) || string.IsNullOrWhiteSpace(shape)) return -1;
+            if (!weaponIndex.TryGetValue(shape, out int id))
+            {
+                id = weaponShapes.Count;
+                weaponShapes.Add(shape);
+                string label = !string.IsNullOrWhiteSpace(item.Description) ? item.Description : shape;
+                weaponNames.Add(label);
+                weaponMounts.Add(stream.ImageMounts.TryGetValue(item.Image, out var mount) ? mount : null);
+                weaponIndex[shape] = id;
+            }
+            return id;
+        }
+        int PackShapeId(TribesGhost g)
+        {
+            if (g?.Player == null) return -1;
+            int itemType = g.Player.Images[1].Type;
+            if (itemType < 0 || !stream.Items.TryGetValue(itemType, out var item) || item.Image < 0) return -1;
+            if (!stream.DataShapes.TryGetValue((6, item.Image), out var shape) || string.IsNullOrWhiteSpace(shape)) return -1;
+            if (!packIndex.TryGetValue(shape, out int id))
+            {
+                id = packShapes.Count;
+                packShapes.Add(shape);
+                string label = !string.IsNullOrWhiteSpace(item.Description) ? item.Description : shape;
+                packNames.Add(label);
+                packMounts.Add(stream.ImageMounts.TryGetValue(item.Image, out var mount) ? mount : null);
+                packIndex[shape] = id;
+            }
+            return id;
+        }
+        int ResolveExplosionKind(TribesGhost g, int explicitExpBlock, out float scale)
+        {
+            scale = 1.0f;
+            int expBlock = explicitExpBlock;
+            if (expBlock < 0 && g.DataGroup >= 0 && g.DataBlock >= 0 &&
+                stream.ProjectileExplosions.TryGetValue((g.DataGroup, g.DataBlock), out int defExp))
+                expBlock = defExp;
+            string expShape = (expBlock >= 0 && stream.ExplosionShapes.TryGetValue(expBlock, out var es) ? es : "") ?? "";
+            string prShape = (stream.ShapeOf(g) ?? "").ToLowerInvariant();
+            string low = expShape.ToLowerInvariant();
+            if (low.Contains("mortar") || prShape.Contains("mortar")) { scale = 1.85f; return 1; }
+            if (low.Contains("shockwave") || prShape.Contains("discb")) { scale = 1.25f; return 0; }
+            if (low.Contains("fiery") || prShape.Contains("grenade") || g.Class == "Grenade") { scale = 1.15f; return 2; }
+            if (low.Contains("blue")) { scale = 1.10f; return 3; }
+            if (low.Contains("fusion") || prShape.Contains("fusion")) { scale = 1.05f; return 4; }
+            if (low.Contains("plasma") || prShape.Contains("plasma")) { scale = 1.0f; return 5; }
+            if (low.Contains("enex") || prShape.Contains("enbolt")) { scale = 0.75f; return 6; }
+            if (low.Contains("laser") || g.Class == "LaserProjectile") { scale = 0.85f; return 7; }
+            if (g.Class is "RocketDumb" or "SeekingMissile") { scale = 1.25f; return 0; }
+            scale = 0.55f;
+            return 8; // bullet/chaingun spark
+        }
+        string ExplosionWav(TribesGhost g, int explicitExpBlock)
+        {
+            int eb = explicitExpBlock >= 0 ? explicitExpBlock
+                : (g.DataGroup >= 0 && g.DataBlock >= 0 && stream.ProjectileExplosions.TryGetValue((g.DataGroup, g.DataBlock), out int de) ? de : -1);
+            string wav = null;
+            if (eb >= 0 && stream.ExplosionSounds.TryGetValue(eb, out int sb))
+                stream.SoundNames.TryGetValue(sb, out wav);
+            return wav ?? (g.Class is "RocketDumb" or "Grenade" or "SeekingMissile" ? "exp3.wav" : null);
+        }
+        int CountInventoryByName(string needle)
+        {
+            int total = 0;
+            foreach (var kv in stream.Items)
+            {
+                if (kv.Key >= 0 && kv.Key < stream.Inventory.Length && stream.Inventory[kv.Key] > 0)
+                {
+                    string desc = kv.Value.Description ?? "";
+                    if (desc.Equals(needle, StringComparison.OrdinalIgnoreCase) ||
+                        (desc.Contains(needle, StringComparison.OrdinalIgnoreCase) &&
+                         !desc.Contains("Ammo", StringComparison.OrdinalIgnoreCase) &&
+                         !desc.Contains("Launcher", StringComparison.OrdinalIgnoreCase) &&
+                         !desc.Contains("Pack", StringComparison.OrdinalIgnoreCase)))
+                        total += stream.Inventory[kv.Key];
+                }
+            }
+            return total;
+        }
+
+        int SoundFileId(string wav)
+        {
+            if (string.IsNullOrWhiteSpace(wav)) return -1;
+            string clean = wav.Trim().Replace('\\', '/');
+            if (clean.StartsWith('"') && clean.EndsWith('"') && clean.Length >= 2) clean = clean[1..^1];
+            if (string.IsNullOrWhiteSpace(clean)) return -1;
+            if (!soundFileIndex.TryGetValue(clean, out int id))
+            {
+                id = soundFiles.Count;
+                soundFiles.Add(clean);
+                soundFileIndex[clean] = id;
+            }
+            return id;
+        }
+        bool TryListenerPos(out float lx, out float ly, out float lz)
+        {
+            if (stream.ControlGhost >= 0 && stream.ControlGhost < stream.Ghosts.Length)
+            {
+                var cg = stream.Ghosts[stream.ControlGhost];
+                if (cg?.Player != null && stream.PlayerControl is { HasPosition: true } pc && Sane(pc.X, pc.Y, pc.Z))
+                { lx = pc.X; ly = pc.Y; lz = pc.Z; return true; }
+                if (cg?.Class is "Flier" or "Vehicle" && stream.VehicleControl is { HasPosition: true } vc && Sane(vc.X, vc.Y, vc.Z))
+                { lx = vc.X; ly = vc.Y; lz = vc.Z; return true; }
+                if (cg?.Class == "ObserverCamera" && stream.ObserverControl is { HasPosition: true } oc && Sane(oc.X, oc.Y, oc.Z))
+                { lx = oc.X; ly = oc.Y; lz = oc.Z; return true; }
+            }
+            lx = ly = lz = 0;
+            return false;
+        }
+        void AddSoundCue(uint ms, string wav, int kind, float x, float y, float z, double gain)
+        {
+            int sid = SoundFileId(wav);
+            if (sid < 0) return;
+            sounds.Add(new[] { (double)ms, sid, kind, R2(x), R2(y), R2(z), R2(gain) });
+        }
+
         string warning = null;
         string PlayerName(string id) =>
             warning == null && int.TryParse(id, out int slot) && stream.Players.TryGetValue(slot, out var player)
             && !string.IsNullOrWhiteSpace(player.Name) ? player.Name : id;
+        int GhostClientId(TribesGhost g)
+        {
+            int slot = g.OwnerClient >= 0 ? g.OwnerClient : g.ControlClient;
+            return slot >= 0 ? 2048 + slot : -1;
+        }
+        string GhostPlayerName(TribesGhost g)
+        {
+            int cid = GhostClientId(g);
+            if (cid >= 0 && stream.Players.TryGetValue(cid, out var pl) && !string.IsNullOrWhiteSpace(pl.Name))
+                return pl.Name;
+            return string.IsNullOrWhiteSpace(g.Name) ? $"Player {g.Index}" : g.Name;
+        }
+        int GhostPlayerTeam(TribesGhost g)
+        {
+            int cid = GhostClientId(g);
+            if (cid >= 0 && stream.Players.TryGetValue(cid, out var pl) && pl.Team >= 0)
+                return pl.Team;
+            return g.Team;
+        }
+        string GhostPlayerSkin(TribesGhost g)
+        {
+            int cid = GhostClientId(g);
+            if (cid >= 0 && stream.Players.TryGetValue(cid, out var pl) && !string.IsNullOrWhiteSpace(pl.Skin))
+                return pl.Skin;
+            return "base";
+        }
+        void RecordPlayerSample(TribesGhost g, float x, float y, float z, float yaw, float pitch, int flags)
+        {
+            if (!Sane(x, y, z)) return;
+            ExpandBounds(x, y, z);
+            int cid = GhostClientId(g);
+            int team = GhostPlayerTeam(g);
+            string name = GhostPlayerName(g);
+            string skin = GhostPlayerSkin(g);
+            string shape = stream.ShapeOf(g) ?? "larmor.dts";
+            if (!activeActors.TryGetValue(g, out var tr))
+            {
+                var actor = new SceneActor(g.Index, "Player", g.Class, shape, skin, cid, team, name, new List<double[]>());
+                tr = new ActorTrack { Actor = actor };
+                activeActors[g] = tr;
+                actors.Add(actor);
+            }
+            else if ((cid >= 0 && (tr.Actor.ClientId < 0 || tr.Actor.Name.StartsWith("Player ") || tr.Actor.Team < 0 || tr.Actor.Skin == "base")) ||
+                     (tr.Actor.Shape == "larmor.dts" && shape != "larmor.dts"))
+            {
+                int idx = actors.IndexOf(tr.Actor);
+                tr.Actor = tr.Actor with { ClientId = cid >= 0 ? cid : tr.Actor.ClientId, Team = team >= 0 ? team : tr.Actor.Team, Name = name, Skin = skin, Shape = shape };
+                if (idx >= 0) actors[idx] = tr.Actor;
+            }
+            int weapon = WeaponShapeId(g);
+            int pack = PackShapeId(g);
+            if (g.Player.Images[2].Type >= 0) flags |= 64; // bit 6 = carrying flag
+            bool changed = !tr.HasSample || flags != tr.LastFlags || weapon != tr.LastWeapon || pack != tr.LastPack ||
+                Math.Abs(x - tr.LastX) + Math.Abs(y - tr.LastY) + Math.Abs(z - tr.LastZ) > 0.05f ||
+                Math.Abs(yaw - tr.LastYaw) > 0.015f || Math.Abs(pitch - tr.LastPitch) > 0.015f;
+            if (changed)
+            {
+                tr.Actor.Samples.Add(new[] { (double)time, R2(x), R2(y), R2(z), R3(yaw), R3(pitch), (double)flags, (double)weapon, (double)pack });
+                tr.LastX = x; tr.LastY = y; tr.LastZ = z; tr.LastYaw = yaw; tr.LastPitch = pitch;
+                tr.LastFlags = flags; tr.LastWeapon = weapon; tr.LastPack = pack; tr.LastMs = time; tr.HasSample = true;
+            }
+        }
+
         stream.MessageReceived += line => {
             int split = line.IndexOf(": ", StringComparison.Ordinal);
             string source = split < 0 ? "" : line[..split];
             string text = split < 0 ? line : line[(split + 2)..];
-            string kind = source.EndsWith("/2") || source.EndsWith("/3") ? "Chat" : "Message";
-            if (kind == "Chat") text = PlayerName(source.Split('/')[0]) + ": " + text;
+            int msgType = 1;
+            string[] srcParts = source.Split('/');
+            if (srcParts.Length >= 2 && int.TryParse(srcParts[1], out int parsedType)) msgType = parsedType;
+            string kind = msgType is 2 or 3 ? "Chat" : "Message";
+            string senderVoice = null;
+            if (int.TryParse(srcParts[0], out int senderSlot) && stream.Players.TryGetValue(senderSlot, out var sp))
+                senderVoice = sp.Voice;
+            var wavMatch = Regex.Match(text, @"~w([A-Za-z0-9_.\-/]+)");
+            if (wavMatch.Success)
+            {
+                string w = wavMatch.Groups[1].Value;
+                // Chat sounds are the sender's voice pack; a sender lost from the roster (damaged recording) gets
+                // male1, as voice events do.
+                string cueName = kind == "Chat" && !w.Contains('/')
+                    ? $"{(string.IsNullOrWhiteSpace(senderVoice) ? "male1" : senderVoice)}/{w}" : w;
+                AddSoundCue(time, cueName, 0, 0, 0, 0, kind == "Chat" ? 0.85 : 0.80);
+            }
+            string rawText = StripWave(text);
+            // Detect stock Tribes 1 CTF flag captures from game messages (stock 1.11 doesn't push DeltaScore until Tab is pressed)
+            if (msgType <= 1)
+            {
+                // Stock death messages: the one kill source for marks, the bar and the stat sheet.
+                var death = info.OnMessage(time, rawText, msgType);
+                if (death is { Kind: "Kill" or "TeamKill" })
+                {
+                    var km = new Mark(time, death.Kind, rawText, -1, FindPlayerTeamByName(death.Killer), IsPovName(death.Killer));
+                    // A stats mod's KillTrak for the same kill came first: this message replaces its mark.
+                    int ki = marks.Count;
+                    if (killMarks.TryGetValue(death.Victim ?? "", out var prevK) && !prevK.Stock && time - prevK.Ms <= 600) marks[ki = prevK.Index] = km;
+                    else marks.Add(km);
+                    killMarks[death.Victim ?? ""] = (time, ki, true);
+                }
+                RoundWin(rawText);
+                // Capture and Hold (towerswitch.cs): "Diamondback captured the Southwest Tower from the Starwolf team!",
+                // or "... claimed <tower> for the <team> team!" for a neutral one; the actor reads "You ...".
+                var tower = Regex.Match(rawText, @"^(.+?) (?:captured .+? from|claimed .+? for) the .+? team!$");
+                if (tower.Success)
+                {
+                    string who = tower.Groups[1].Value;
+                    int tt = who == "You" ? PovTeam() : FindPlayerTeamByName(who);
+                    info.OnObjective(tt);
+                    marks.Add(new(time, "Capture", rawText, msgType, tt, IsPovName(who)));
+                    return;
+                }
+                // Find and Retrieve: "Macros conveyed the East Flag to base." (the stat sheet counts it in OnMessage).
+                // Defend and Destroy (staticshapes.cs): "X destroyed an objective!"; a friendly one scores for the others.
+                var objective = Regex.Match(rawText, @"^(.+?) (?:conveyed .+ to base\.|destroyed an objective!)");
+                if (objective.Success)
+                {
+                    string who = objective.Groups[1].Value;
+                    int ot = who == "You" ? PovTeam() : FindPlayerTeamByName(who);
+                    if (rawText.EndsWith("destroyed an objective!", StringComparison.Ordinal)) info.OnObjective(ot);
+                    marks.Add(new(time, "Capture", rawText, msgType, ot, IsPovName(who)));
+                    return;
+                }
+                var capMatch = Regex.Match(rawText, @"^(.+?)\s+captured the (.+?)\s+flag!", RegexOptions.IgnoreCase);
+                if (capMatch.Success && (long)time - lastCapMs > 600)
+                {
+                    lastCapMs = time;
+                    string capper = capMatch.Groups[1].Value.Trim();
+                    string flagTeamName = capMatch.Groups[2].Value.Trim();
+                    int capTeam = FindPlayerTeamByName(capper);
+                    if (capTeam < 0)
+                    {
+                        // Capper unknown: only with exactly two teams is it the flag team's opponent.
+                        int flagTeam = FindTeamByName(flagTeamName);
+                        var realTeams = stream.Teams.Keys.Where(k => k >= 0).ToList();
+                        if (flagTeam >= 0 && realTeams.Count == 2) capTeam = realTeams.First(k => k != flagTeam);
+                    }
+                    if (capTeam >= 0) IncrementTeamCap(capTeam);
+                    marks.Add(new(time, "Capture", rawText, msgType, capTeam, IsPovName(capper)));
+                    return;
+                }
+            }
+            if (kind == "Chat") text = PlayerName(srcParts[0]) + ": " + text;
             if (kind != "Chat" && Regex.IsMatch(text, @"\bmid[ -]?air\b", RegexOptions.IgnoreCase))
-                kind = "Midair mention";
-            marks.Add(new(time, kind, text));
+                kind = "Midair";
+            marks.Add(new(time, kind, text, msgType));
+        };
+        stream.SoundReceived += s => {
+            if (string.IsNullOrWhiteSpace(s.Name)) return;
+            if (s.Kind == "Voice")
+            {
+                string voice = s.Player >= 0 && stream.Players.TryGetValue(s.Player, out var vp) && !string.IsNullOrWhiteSpace(vp.Voice)
+                    ? vp.Voice : "male1";
+                string vname = s.Name.Contains('/') ? s.Name : $"{voice}/{s.Name}";
+                AddSoundCue(time, vname, 0, 0, 0, 0, 0.90);
+            }
+            else if (s.Kind == "Sound" && s.Ghost >= 0 && s.Ghost < stream.Ghosts.Length && stream.Ghosts[s.Ghost] is { } sg)
+            {
+                float gx = sg.X, gy = sg.Y, gz = sg.Z;
+                bool hasPos = sg.HasPosition;
+                if (sg.Index == stream.ControlGhost && sg.Player != null && stream.PlayerControl is { HasPosition: true } spc)
+                { gx = spc.X; gy = spc.Y; gz = spc.Z; hasPos = true; }
+                else if (sg.Index == stream.ControlGhost && sg.Class is "Flier" or "Vehicle" && stream.VehicleControl is { HasPosition: true } svc)
+                { gx = svc.X; gy = svc.Y; gz = svc.Z; hasPos = true; }
+                if (hasPos && Sane(gx, gy, gz)) AddSoundCue(time, s.Name, 1, gx, gy, gz, 0.85);
+                else AddSoundCue(time, s.Name, 0, 0, 0, 0, 0.75);
+            }
+            else if (s.Kind == "LocSound" && s.DistanceFraction > 0f && TryListenerPos(out float lx, out float ly, out float lz))
+            {
+                float dist = s.DistanceFraction * 160f;
+                AddSoundCue(time, s.Name, 1, lx + s.DX * dist, ly + s.DY * dist, lz + s.DZ * dist, 0.85);
+            }
+            else
+            {
+                AddSoundCue(time, s.Name, 0, 0, 0, 0, 0.75);
+            }
         };
         stream.RemoteCallReceived += call => {
             if (call.Length < 2) return;
+            info.OnRemoteCall(time, call);
             string from = PlayerName(call[1]);
             string to = call.Length > 2 ? PlayerName(call[2]) : "";
             switch (call[0].ToLowerInvariant())
             {
                 case "minfo": case "missionname": marks.Add(new(time, "Mission", call[1])); break;
-                case "bp": case "cp": marks.Add(new(time, "Notice", call[1])); break;
-                case "midairdisc" when call.Length >= 3: marks.Add(new(time, "Midair", $"Disc: {from} → {to}")); break;
-                case "midairnade" when call.Length >= 3: marks.Add(new(time, "Midair", $"Grenade: {from} → {to}")); break;
-                case "flagcaptured" when call.Length >= 3: marks.Add(new(time, "Capture", $"{to} captured a flag (team {call[1]})")); break;
+                case "bp": case "cp":
+                    marks.Add(new(time, "Notice", call[1])); info.OnNotice(time, call[1]);
+                    RoundWin(Regex.Replace(call[1], "<[^>]*>", "").Trim());
+                    break;
+                case "midairdisc" when call.Length >= 3: marks.Add(new(time, "Midair", $"Disc: {from} → {to}", -1, -1, IsPovName(from) || IsPovName(to))); break;
+                case "midairnade" when call.Length >= 3: marks.Add(new(time, "Midair", $"Grenade: {from} → {to}", -1, -1, IsPovName(from) || IsPovName(to))); break;
+                case "flagcaptured" when call.Length >= 3:
+                    if ((long)time - lastCapMs > 600)
+                    {
+                        lastCapMs = time;
+                        int capTeam = int.TryParse(call[2], out int capSlot) && stream.Players.TryGetValue(capSlot, out var capper) ? capper.Team : -1;
+                        if (capTeam < 0 && int.TryParse(call[1], out int argTeam)) capTeam = argTeam;
+                        IncrementTeamCap(capTeam);
+                        marks.Add(new(time, "Capture", $"{to} captured a flag", -1, capTeam, IsPovName(to)));
+                    }
+                    break;
                 case "killtrak" when call.Length >= 4: AddKill(call[1], call[2], call[3]); break;
                 case "killupdate" when call.Length >= 4: AddKill(call[2], call[1], call[3]); break;
             }
@@ -46,14 +556,33 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
         void AddKill(string killer, string victim, string weapon)
         {
             string name = PlayerName(victim);
-            if (killer == "0" || killer == victim) marks.Add(new(time, "Death", $"{name} died ({weapon})"));
-            else marks.Add(new(time, "Kill", $"{PlayerName(killer)} → {name} ({weapon})"));
+            if (recentDeaths.TryGetValue(name, out uint prevMs) && time - prevMs < 600) return;
+            recentDeaths[name] = time;
+            if (killer == "0" || killer == victim) marks.Add(new(time, "Death", $"{name} died ({weapon})", -1, -1, IsPovName(name)));
+            else
+            {
+                string kName = PlayerName(killer);
+                // Its stock death message came first: that mark stands for the kill.
+                if (!(killMarks.TryGetValue(name, out var prevK) && prevK.Stock && time - prevK.Ms <= 600))
+                {
+                    killMarks[name] = (time, marks.Count, false);
+                    marks.Add(new(time, "Kill", $"{kName} → {name} ({weapon})", -1, -1, IsPovName(kName)));
+                }
+                if (IsPovName(name)) marks.Add(new(time, "Death", $"{name} killed by {kName} ({weapon})", -1, -1, true));
+            }
         }
+
         int count = 0, recovered = 0;
         var lives = new Dictionary<int, (TribesGhost Ghost, bool Dead)>();
+        var currentGhosts = new HashSet<TribesGhost>();
+        var removedActors = new List<TribesGhost>();
+        double[] lastControl = null;
+
         foreach (var packet in rec.Packets)
         {
-            time = packet.TimeMs;
+            // Never backwards: a resync after damage may land up to 5 s back, and every elapsed time here is unsigned.
+            time = Math.Max(time, packet.TimeMs);
+            if (stream.TerrainGravity is >= -100f and <= -1f) Gravity = stream.TerrainGravity;
             int before = marks.Count;
             if (warning != null)
             {
@@ -62,33 +591,445 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                     stream.ReadMessagePrefix(packet.Data);
                     recovered += marks.Count - before;
                 }
-                catch (TribesDecodeException) { marks.RemoveRange(before, marks.Count - before); }
+                catch (TribesDecodeException) { DropMarksFrom(before); }
                 continue;
             }
             try { stream.ReadPacket(packet.Data); }
             catch (TribesDecodeException e)
             {
-                marks.RemoveRange(before, marks.Count - before);
+                DropMarksFrom(before);
                 warning = $"World decoding stopped at {time / 1000.0:F2}s: {e.Message}.";
                 continue;
             }
             count++;
+            info.Sync(time);
+            SyncMissionReset();
+            while (pairedDeaths < deathMarks.Count && marks[deathMarks[pairedDeaths].Index].Ms + 600 < time) PairDeath(deathMarks[pairedDeaths++]);
+            currentGhosts.Clear();
             foreach (var g in stream.Ghosts)
             {
-                if (g?.Player == null) continue;
-                if (lives.TryGetValue(g.Index, out var last) && last.Ghost == g && !last.Dead && g.Player.Dead)
+                if (g == null) continue;
+                currentGhosts.Add(g);
+                if (g.Class == "SimVolume" && !string.IsNullOrWhiteSpace(g.Name) && volumeSet.Add(g.Name))
+                    volumes.Add(g.Name);
+                else if (g.Class == "SimPalette" && !string.IsNullOrWhiteSpace(g.Name))
+                    palette = g.Name;
+                else if (g.Class == "SimTerrain" && !string.IsNullOrWhiteSpace(g.Name) && terrain == null)
+                    terrain = new SceneTerrain(g.Name, g.X, g.Y, stream.TerrainVisibleDistance, stream.TerrainHazeDistance);
+                else if (g.Sky != null)
                 {
-                    string name = stream.Players.TryGetValue(2048 + g.ControlClient, out var player) ? player.Name : g.Name;
-                    marks.Add(new(time, "Death", string.IsNullOrWhiteSpace(name) ? $"Player ghost {g.Index} died" : name + " died"));
+                    if (skyDml == null && !string.IsNullOrWhiteSpace(g.Sky.Dml)) skyDml = g.Sky.Dml;
+                    skyColor ??= ValidColor(g.Sky.SkyColor);
+                    hazeColor ??= ValidColor(g.Sky.HazeColor);
                 }
-                lives[g.Index] = (g, g.Player.Dead);
+                else if (g.Planet != null && sun == null)
+                {
+                    sun = new SceneSun(g.Planet.Azimuth, g.Planet.Incidence,
+                        ValidColor(g.Planet.Intensity) ?? new[] { 0.85f, 0.83f, 0.78f },
+                        ValidColor(g.Planet.Ambient) ?? new[] { 0.35f, 0.38f, 0.42f });
+                }
+
+                if (g.Player != null)
+                {
+                    if (lives.TryGetValue(g.Index, out var last) && last.Ghost == g && !last.Dead && g.Player.Dead)
+                    {
+                        // The armor's die animations carry the death cry (animData SoundPlayerDeath); blown up plays its explosion.
+                        if (g.DataBlock >= 0 && stream.Armors.TryGetValue(g.DataBlock, out var dArm))
+                        {
+                            int da = g.Player.DeathAnimation, snd = -1;
+                            if (da >= 0 && da < dArm.AnimSounds.Length) snd = dArm.AnimSounds[da];
+                            else if (g.Player.BlownUp && dArm.Explosion >= 0 && stream.ExplosionSounds.TryGetValue(dArm.Explosion, out int es)) snd = es;
+                            if (snd >= 0 && stream.SoundNames.TryGetValue(snd, out var dWav) && !string.IsNullOrEmpty(dWav))
+                            {
+                                // From the body, the recorder's own too (as in the game: the death camera stays near it).
+                                if (!g.HasPosition) AddSoundCue(time, dWav, 0, 0, 0, 0, 0.90);
+                                else AddSoundCue(time, dWav, 1, g.X, g.Y, g.Z + 1.0f, 0.90);
+                            }
+                        }
+                        string name = GhostPlayerName(g);
+                        if (!recentDeaths.TryGetValue(name, out uint prevD) || time - prevD >= 1000)
+                        {
+                            recentDeaths[name] = time;
+                            deathMarks.Add((marks.Count, name));
+                            marks.Add(new(time, "Death", name + " died", -1, -1, IsPovName(name)));
+                        }
+                    }
+                    lives[g.Index] = (g, g.Player.Dead);
+
+                    // Locally controlled player's position/orientation arrives via PlayerControl (PSC),
+                    // not Player::packUpdate. Mounted pilots follow their vehicle's live position.
+                    float px = g.X, py = g.Y, pz = g.Z;
+                    bool hasPlayerPos = g.HasPosition;
+                    if (g.Index == stream.ControlGhost && stream.PlayerControl is { HasPosition: true } lpc && !g.Player.Dead)
+                    {
+                        px = lpc.X; py = lpc.Y; pz = lpc.Z; hasPlayerPos = true;
+                        int flags = (g.Player.Dead ? 1 : 0) | (lpc.Jetting ? 2 : 0) | (lpc.Crouching ? 4 : 0) | (lpc.Contact ? 8 : 0);
+                        RecordPlayerSample(g, lpc.X, lpc.Y, lpc.Z, lpc.Yaw, lpc.Pitch, flags);
+                    }
+                    else if (g.Player.MountGhost >= 0 && g.Player.MountGhost < stream.Ghosts.Length &&
+                             stream.Ghosts[g.Player.MountGhost] is { } mount)
+                    {
+                        float mx = mount.X, my = mount.Y, mz = mount.Z, myaw = mount.RotZ, mpitch = mount.RotX;
+                        bool hasMountPos = mount.HasPosition;
+                        if (mount.Index == stream.ControlGhost && stream.VehicleControl is { HasPosition: true } mvc)
+                        {
+                            mx = mvc.X; my = mvc.Y; mz = mvc.Z; myaw = mvc.RotZ; mpitch = mvc.RotX;
+                            hasMountPos = true;
+                        }
+                        if (hasMountPos)
+                        {
+                            px = mx; py = my; pz = mz; hasPlayerPos = true;
+                            int flags = (g.Player.Dead ? 1 : 0) | 32; // bit 5 = mounted in vehicle
+                            RecordPlayerSample(g, mx, my, mz, myaw, mpitch, flags);
+                        }
+                    }
+                    else if (g.HasPosition)
+                    {
+                        int flags = (g.Player.Dead ? 1 : 0) | (g.Player.Jetting ? 2 : 0) | (g.Player.Crouching ? 4 : 0) | (g.Player.Contact ? 8 : 0);
+                        RecordPlayerSample(g, g.X, g.Y, g.Z, g.RotZ, g.Player.Pitch, flags);
+                    }
+
+                    // Detect weapon firing from mounted ItemImage FireCount increments
+                    bool firedNow = false;
+                    if (!playerFireCounts.TryGetValue(g, out var prevFires))
+                    {
+                        prevFires = new int[8];
+                        for (int slot = 0; slot < 8; slot++) prevFires[slot] = g.Player.Images[slot].FireCount;
+                        playerFireCounts[g] = prevFires;
+                    }
+                    else if (hasPlayerPos && Sane(px, py, pz))
+                    {
+                        for (int slot = 0; slot < 8; slot++)
+                        {
+                            var img = g.Player.Images[slot];
+                            if (img.Type >= 0 && img.FireCount != prevFires[slot])
+                            {
+                                prevFires[slot] = img.FireCount;
+                                if (slot == 0)
+                                {
+                                    firedNow = true;
+                                    if (g.Index == stream.ControlGhost) localFireSeq++;
+                                }
+                                if (stream.Items.TryGetValue(img.Type, out var item) && item.Image >= 0 &&
+                                    stream.ImageFireSounds.TryGetValue(item.Image, out int sndBlock) &&
+                                    stream.SoundNames.TryGetValue(sndBlock, out var wav))
+                                {
+                                    AddSoundCue(time, wav, 1, px, py, pz + 1.4f, 0.85);
+                                }
+                            }
+                        }
+                    }
+                    if (firedNow && activeActors.TryGetValue(g, out var ftr) && ftr.Actor.Samples.Count > 0)
+                    {
+                        var lastS = ftr.Actor.Samples[^1];
+                        lastS[6] = (int)lastS[6] | 128; // bit 7 = fired muzzle flash
+                    }
+                    continue;
+                }
+                if (g.Projectile != null)
+                {
+                    var pr = g.Projectile;
+                    float sx = g.X, sy = g.Y, sz = g.Z;
+                    bool hasStart = g.HasPosition && Sane(sx, sy, sz);
+                    if (!hasStart && pr.Shooter >= 0 && pr.Shooter < stream.Ghosts.Length &&
+                        stream.Ghosts[pr.Shooter] is { HasPosition: true } shooter && Sane(shooter.X, shooter.Y, shooter.Z))
+                    {
+                        sx = shooter.X; sy = shooter.Y; sz = shooter.Z + 1.5f;
+                        hasStart = true;
+                    }
+                    if (!hasStart && pr.HasExplodePosition && Sane(pr.EX, pr.EY, pr.EZ))
+                    {
+                        sx = pr.EX; sy = pr.EY; sz = pr.EZ;
+                        hasStart = true;
+                    }
+                    if (hasStart)
+                    {
+                        ExpandBounds(sx, sy, sz);
+                        if (!activeActors.TryGetValue(g, out var tr))
+                        {
+                            string shape = stream.ShapeOf(g) ?? "";
+                            var actor = new SceneActor(g.Index, "Projectile", g.Class, shape, "", pr.Shooter, g.Team, g.Class, new List<double[]>());
+                            tr = new ActorTrack { Actor = actor };
+                            activeActors[g] = tr;
+                            actors.Add(actor);
+                        }
+                        bool isBeam = pr.HasEnd && Sane(pr.EndX, pr.EndY, pr.EndZ);
+                        float ax = isBeam ? pr.EndX : pr.VX, ay = isBeam ? pr.EndY : pr.VY, az = isBeam ? pr.EndZ : pr.VZ;
+                        if (!Sane(ax, ay, az)) { ax = ay = az = 0; isBeam = false; }
+                        int rest = 0;
+                        if (g.Class == "Grenade" && !isBeam)
+                        {
+                            // Launcher grenades and mortars: the full velocity comes only at launch, bounces and rest
+                            // (zero), in flight just its direction; carry it under gravity in between.
+                            if (!tr.HasSample || pr.VX != tr.RecvVX || pr.VY != tr.RecvVY || pr.VZ != tr.RecvVZ)
+                            {
+                                tr.RecvVX = pr.VX; tr.RecvVY = pr.VY; tr.RecvVZ = pr.VZ; tr.RecvMs = time;
+                            }
+                            // At rest the server sends a near-zero velocity, not an exact zero; a full velocity comes
+                            // only at launch, bounces and rest, so a bounce this slow is rest too.
+                            if (Math.Abs(pr.VX) + Math.Abs(pr.VY) + Math.Abs(pr.VZ) < 0.5f) { ax = ay = az = 0; rest = 4; }
+                            else az = tr.RecvVZ + Gravity * (time - tr.RecvMs) / 1000f;
+                        }
+                        float px = pr.Exploded && pr.HasExplodePosition && Sane(pr.EX, pr.EY, pr.EZ) ? pr.EX : sx;
+                        float py = pr.Exploded && pr.HasExplodePosition && Sane(pr.EX, pr.EY, pr.EZ) ? pr.EY : sy;
+                        float pz = pr.Exploded && pr.HasExplodePosition && Sane(pr.EX, pr.EY, pr.EZ) ? pr.EZ : sz;
+                        int flags = (pr.Exploded ? 1 : 0) | (isBeam ? 2 : 0) | rest;
+                        bool changed = !tr.HasSample || pr.Version != tr.LastVersion || flags != tr.LastFlags ||
+                            Math.Abs(px - tr.LastX) + Math.Abs(py - tr.LastY) + Math.Abs(pz - tr.LastZ) > 0.1f;
+                        if (changed)
+                        {
+                            tr.Actor.Samples.Add(new[] { (double)time, R2(px), R2(py), R2(pz), R2(ax), R2(ay), R2(az), (double)flags });
+                            tr.LastX = px; tr.LastY = py; tr.LastZ = pz;
+                            tr.LastVX = isBeam ? 0 : ax; tr.LastVY = isBeam ? 0 : ay; tr.LastVZ = isBeam ? 0 : az;
+                            tr.LastMs = time; tr.LastFlags = flags; tr.LastVersion = pr.Version; tr.HasSample = true;
+                        }
+                        if (pr.Exploded && explodedProjectiles.Add(g))
+                        {
+                            int ekind = ResolveExplosionKind(g, pr.ExplosionBlock, out float escale);
+                            explosions.Add(new[] { (double)time, R2(px), R2(py), R2(pz), ekind, R2(escale) });
+                            string expWav = ExplosionWav(g, pr.ExplosionBlock);
+                            if (expWav != null) AddSoundCue(time, expWav, 1, px, py, pz, 0.90);
+                        }
+                        else if (g.Class == "LaserProjectile" && pr.Hit && isBeam && explodedProjectiles.Add(g))
+                        {
+                            explosions.Add(new[] { (double)time, R2(pr.EndX), R2(pr.EndY), R2(pr.EndZ), 7, 0.85 });
+                        }
+                    }
+                    continue;
+                }
+                if (g.Class == "Mine")
+                {
+                    // Hand grenades and mines are MineData items (stock grenade.cs throws one per grenade):
+                    // track their flight like a projectile; flag 4 = at rest (no gravity, no timeout).
+                    if (g.HasPosition && Sane(g.X, g.Y, g.Z))
+                    {
+                        ExpandBounds(g.X, g.Y, g.Z);
+                        if (!activeActors.TryGetValue(g, out var tr))
+                        {
+                            var actor = new SceneActor(g.Index, "Projectile", "Mine", stream.ShapeOf(g) ?? "", "", -1, g.Team, "Mine", new List<double[]>());
+                            tr = new ActorTrack { Actor = actor };
+                            activeActors[g] = tr;
+                            actors.Add(actor);
+                        }
+                        // The server resends the position about once a second but not the velocity: carry it under
+                        // gravity (20 m/s², measured from the throw and the next correction).
+                        bool moved = Math.Abs(g.X - tr.LastX) + Math.Abs(g.Y - tr.LastY) + Math.Abs(g.Z - tr.LastZ) > 0.05f;
+                        if (!tr.HasSample || g.VX != tr.RecvVX || g.VY != tr.RecvVY || g.VZ != tr.RecvVZ)
+                        {
+                            tr.RecvVX = g.VX; tr.RecvVY = g.VY; tr.RecvVZ = g.VZ; tr.RecvMs = time;
+                        }
+                        float fall = Gravity * (time - tr.RecvMs) / 1000f;
+                        float mvx = g.AtRest ? 0 : tr.RecvVX, mvy = g.AtRest ? 0 : tr.RecvVY, mvz = g.AtRest ? 0 : tr.RecvVZ + fall;
+                        int flags = g.AtRest ? 4 : 0;
+                        // "At rest" arrives a few ms before its position: wait for the position instead of snapping
+                        // back, but not past 250 ms (the position may already have come).
+                        if (!g.AtRest || tr.LastFlags != 0) tr.RestSeenMs = -1;
+                        else if (tr.RestSeenMs < 0) tr.RestSeenMs = time;
+                        bool restBeforePos = g.AtRest && tr.LastFlags == 0 && !moved && time - tr.RestSeenMs < 250;
+                        if (!restBeforePos && !explodedProjectiles.Contains(g) && (!tr.HasSample || flags != tr.LastFlags || moved))
+                        {
+                            tr.Actor.Samples.Add(new[] { (double)time, R2(g.X), R2(g.Y), R2(g.Z), R2(mvx), R2(mvy), R2(mvz), (double)flags });
+                            tr.LastX = g.X; tr.LastY = g.Y; tr.LastZ = g.Z;
+                            tr.LastVX = mvx; tr.LastVY = mvy; tr.LastVZ = mvz;
+                            tr.LastMs = time; tr.LastFlags = flags; tr.HasSample = true;
+                        }
+                        // Mine::Detonate destroys it (damage state 2) about half a second before the ghost goes away.
+                        if (g.DamageState == 2 && tr.HasSample && explodedProjectiles.Add(g))
+                        {
+                            // At rest (its rest sample may still be held back): where it lies. In flight: carried on.
+                            float dt = g.AtRest ? 0f : Math.Clamp((time - tr.LastMs) / 1000f, 0f, 3.0f);
+                            float ga = (tr.LastFlags & 4) == 0 ? Gravity : 0f;
+                            float ex = g.AtRest ? g.X : tr.LastX + tr.LastVX * dt, ey = g.AtRest ? g.Y : tr.LastY + tr.LastVY * dt;
+                            float ez = g.AtRest ? g.Z : tr.LastZ + tr.LastVZ * dt + 0.5f * ga * dt * dt;
+                            int ekind = ResolveExplosionKind(g, -1, out float escale);
+                            explosions.Add(new[] { (double)time, R2(ex), R2(ey), R2(ez), ekind, R2(escale) });
+                            if (ExplosionWav(g, -1) is string mwav) AddSoundCue(time, mwav, 1, ex, ey, ez, 0.90);
+                            tr.Actor.Samples.Add(new[] { (double)time, R2(ex), R2(ey), R2(ez), 0, 0, 0, 16.0 });
+                            tr.HasSample = false; // hidden already: the ghost's deletion adds nothing
+                        }
+                    }
+                    continue;
+                }
+                if (g.Class is "Flier" or "Vehicle")
+                {
+                    float vx = g.X, vy = g.Y, vz = g.Z, vrx = g.RotX, vry = g.RotY, vrz = g.RotZ;
+                    bool hasVehPos = g.HasPosition;
+                    if (g.Index == stream.ControlGhost && stream.VehicleControl is { HasPosition: true } vc)
+                    {
+                        vx = vc.X; vy = vc.Y; vz = vc.Z; vrx = vc.RotX; vry = vc.RotY; vrz = vc.RotZ;
+                        hasVehPos = true;
+                    }
+                    if (hasVehPos && Sane(vx, vy, vz))
+                    {
+                        ExpandBounds(vx, vy, vz);
+                        if (!activeActors.TryGetValue(g, out var tr))
+                        {
+                            string shape = stream.ShapeOf(g) ?? "";
+                            var actor = new SceneActor(g.Index, "Vehicle", g.Class, shape, "", -1, g.Team, string.IsNullOrEmpty(shape) ? g.Class : shape, new List<double[]>());
+                            tr = new ActorTrack { Actor = actor };
+                            activeActors[g] = tr;
+                            actors.Add(actor);
+                        }
+                        bool changed = !tr.HasSample ||
+                            Math.Abs(vx - tr.LastX) + Math.Abs(vy - tr.LastY) + Math.Abs(vz - tr.LastZ) > 0.08f ||
+                            Math.Abs(vrz - tr.LastYaw) > 0.015f || Math.Abs(vrx - tr.LastPitch) > 0.015f;
+                        if (changed)
+                        {
+                            tr.Actor.Samples.Add(new[] { (double)time, R2(vx), R2(vy), R2(vz), R3(vrz), R3(vrx), R3(vry), 0.0 });
+                            tr.LastX = vx; tr.LastY = vy; tr.LastZ = vz; tr.LastYaw = vrz; tr.LastPitch = vrx; tr.HasSample = true;
+                        }
+                    }
+                    continue;
+                }
+                if (g.HasPosition && Sane(g.X, g.Y, g.Z) &&
+                    g.Class is "InteriorShape" or "FearInteriorShape" or "StaticShape" or "Turret" or "Sensor" or "Moveable" or "Item")
+                {
+                    ExpandBounds(g.X, g.Y, g.Z);
+                    bool isInterior = g.Class is "InteriorShape" or "FearInteriorShape";
+                    string kind = isInterior ? "Interior"
+                        : g.Class is "Turret" or "Sensor" ? g.Class
+                        : g.Class == "Item" ? "Item" : "Static";
+                    string shape = isInterior ? (g.Name ?? "") : (stream.ShapeOf(g) ?? "");
+                    string name = g.Name ?? (string.IsNullOrEmpty(shape) ? g.Class : shape);
+                    uint startMs = activeStatics.TryGetValue(g, out var prevS) ? prevS.StartMs : time;
+                    activeStatics[g] = new SceneStatic(g.Index, kind, name, shape, g.Team,
+                        (float)R2(g.X), (float)R2(g.Y), (float)R2(g.Z),
+                        (float)R3(g.RotX), (float)R3(g.RotY), (float)R3(g.RotZ), startMs, uint.MaxValue);
+                }
             }
+            var removedStatics = new List<TribesGhost>();
+            foreach (var kv in activeStatics)
+                if (!currentGhosts.Contains(kv.Key)) removedStatics.Add(kv.Key);
+            foreach (var oldS in removedStatics)
+            {
+                allStatics.Add(activeStatics[oldS] with { EndMs = time });
+                activeStatics.Remove(oldS);
+            }
+            removedActors.Clear();
+            foreach (var kv in activeActors)
+                if (!currentGhosts.Contains(kv.Key)) removedActors.Add(kv.Key);
+            foreach (var deadGhost in removedActors)
+            {
+                var tr = activeActors[deadGhost];
+                if (tr.HasSample)
+                {
+                    if (tr.Actor.Kind == "Projectile")
+                    {
+                        // Grenades, mortars, and some discs detonate on ghost deletion without a separate Exploded update.
+                        // Not mines and hand grenades: they detonate by damage state 2, and are deleted unexploded
+                        // when they leave the recorder's scope.
+                        if (explodedProjectiles.Add(deadGhost) &&
+                            (deadGhost.Class is "RocketDumb" or "Grenade" or "SeekingMissile" ||
+                             (deadGhost.Class == "Bullet" && (tr.Actor.Shape.Contains("plasma", StringComparison.OrdinalIgnoreCase) || tr.Actor.Shape.Contains("fusion", StringComparison.OrdinalIgnoreCase)))))
+                        {
+                            float dt = Math.Clamp((time - tr.LastMs) / 1000f, 0f, 3.0f);
+                            float gAcc = deadGhost.Class == "Grenade" && (tr.LastFlags & 4) == 0 ? Gravity : 0f;
+                            float ex = tr.LastX + tr.LastVX * dt;
+                            float ey = tr.LastY + tr.LastVY * dt;
+                            float ez = tr.LastZ + tr.LastVZ * dt + 0.5f * gAcc * dt * dt;
+                            if (Sane(ex, ey, ez))
+                            {
+                                int ekind = ResolveExplosionKind(deadGhost, -1, out float escale);
+                                explosions.Add(new[] { (double)time, R2(ex), R2(ey), R2(ez), ekind, R2(escale) });
+                                if (ExplosionWav(deadGhost, -1) is string dwav) AddSoundCue(time, dwav, 1, ex, ey, ez, 0.90);
+                            }
+                        }
+                        tr.Actor.Samples.Add(new[] { (double)time, R2(tr.LastX), R2(tr.LastY), R2(tr.LastZ), 0, 0, 0, 16.0 });
+                    }
+                    else if (tr.Actor.Kind == "Player")
+                        tr.Actor.Samples.Add(new[] { (double)time, R2(tr.LastX), R2(tr.LastY), R2(tr.LastZ), R3(tr.LastYaw), R3(tr.LastPitch), 16.0, -1.0, -1.0 });
+                    else
+                        tr.Actor.Samples.Add(new[] { (double)time, R2(tr.LastX), R2(tr.LastY), R2(tr.LastZ), R3(tr.LastYaw), R3(tr.LastPitch), 0.0, 16.0 });
+                }
+                activeActors.Remove(deadGhost);
+            }
+
+            foreach (var tkv in stream.Teams)
+            {
+                if (tkv.Key < 0 || tkv.Key > 7) continue;
+                // Each new server score stands, falls included (deathmatch and C&H scores go down). Captures counted
+                // from messages run ahead of a stale 1.11 score (sent when Tab is pressed) until it changes.
+                int srv = tkv.Value.Score;
+                if (!lastServerScores.TryGetValue(tkv.Key, out int prevSrv) || prevSrv != srv)
+                {
+                    // A rise just ahead of its capture message: that message adds nothing more.
+                    if (lastServerScores.ContainsKey(tkv.Key) && srv > prevSrv && srv > lastTeamScores.GetValueOrDefault(tkv.Key))
+                        serverRiseMs[tkv.Key] = time;
+                    lastServerScores[tkv.Key] = srv;
+                    RecordTeamScore(tkv.Key, srv, fromServer: true);
+                }
+            }
+
+            if (stream.ControlGhost >= 0 && stream.ControlGhost < stream.Ghosts.Length)
+            {
+                var cg = stream.Ghosts[stream.ControlGhost];
+                double[] ctrlSample = null;
+                double[] hudSample = null;
+                if (cg?.Player != null && stream.PlayerControl is { HasPosition: true } pc && Sane(pc.X, pc.Y, pc.Z))
+                {
+                    ExpandBounds(pc.X, pc.Y, pc.Z);
+                    ctrlSample = new[] { (double)time, 0.0, stream.ControlGhost, R2(pc.X), R2(pc.Y), R2(pc.Z), R3(pc.Yaw), R3(pc.Pitch), -1.0, 0.0 };
+                    float maxE = cg.DataBlock >= 0 && stream.Armors.TryGetValue(cg.DataBlock, out var arm) && arm.MaxEnergy > 1f ? arm.MaxEnergy : 60f;
+                    double health = Math.Clamp(1.0 - cg.Player.Damage, 0.0, 1.0);
+                    double energy = Math.Clamp(pc.Energy / maxE, 0.0, 1.0);
+                    int wId = WeaponShapeId(cg);
+                    int pId = PackShapeId(cg);
+                    int ammo = -1;
+                    int wItem = cg.Player.Images[0].Type;
+                    if (wItem >= 0 && stream.Items.TryGetValue(wItem, out var wi) && wi.Image >= 0 &&
+                        stream.ImageAmmoTypes.TryGetValue(wi.Image, out int ammoItem) &&
+                        ammoItem >= 0 && ammoItem < stream.Inventory.Length)
+                        ammo = stream.Inventory[ammoItem];
+                    int grenades = CountInventoryByName("Grenade");
+                    int mines = CountInventoryByName("Mine");
+                    int kit = CountInventoryByName("Repair Kit");
+                    hudSample = new[] { (double)time, R3(health), R3(energy), R2(stream.DamageFlash), wId, ammo, pId, grenades, mines, kit, localFireSeq, pc.Sensor };
+                }
+                else if (cg?.Class is "Flier" or "Vehicle" && stream.VehicleControl is { HasPosition: true } vc && Sane(vc.X, vc.Y, vc.Z))
+                {
+                    ExpandBounds(vc.X, vc.Y, vc.Z);
+                    ctrlSample = new[] { (double)time, 2.0, stream.ControlGhost, R2(vc.X), R2(vc.Y), R2(vc.Z), R3(vc.RotZ), R3(vc.RotX), -1.0, R3(vc.RotY) };
+                    hudSample = new[] { (double)time, R3(Math.Clamp(1.0 - vc.Damage, 0.0, 1.0)), R3(Math.Clamp(vc.Energy, 0.0, 1.0)), R2(stream.DamageFlash), -1, -1, -1, 0, 0, 0, localFireSeq, vc.Sensor };
+                }
+                else if (cg?.Class == "ObserverCamera" && stream.ObserverControl is { Mode: >= 0 } oc)
+                {
+                    float ox = oc.HasPosition && Sane(oc.X, oc.Y, oc.Z) ? oc.X : 0f;
+                    float oy = oc.HasPosition && Sane(oc.X, oc.Y, oc.Z) ? oc.Y : 0f;
+                    float oz = oc.HasPosition && Sane(oc.X, oc.Y, oc.Z) ? oc.Z : 0f;
+                    if (oc.HasPosition && Sane(ox, oy, oz)) ExpandBounds(ox, oy, oz);
+                    ctrlSample = new[] { (double)time, 10.0 + oc.Mode, stream.ControlGhost, R2(ox), R2(oy), R2(oz), R3(oc.RotZ), R3(oc.RotX), (double)oc.OrbitGhost, R2(oc.Distance) };
+                }
+                if (ctrlSample != null)
+                {
+                    bool diff = lastControl == null ||
+                        ctrlSample[1] != lastControl[1] || ctrlSample[2] != lastControl[2] || ctrlSample[8] != lastControl[8] ||
+                        Math.Abs(ctrlSample[3] - lastControl[3]) + Math.Abs(ctrlSample[4] - lastControl[4]) + Math.Abs(ctrlSample[5] - lastControl[5]) > 0.05 ||
+                        Math.Abs(ctrlSample[6] - lastControl[6]) > 0.015 || Math.Abs(ctrlSample[7] - lastControl[7]) > 0.015 ||
+                        Math.Abs(ctrlSample[9] - lastControl[9]) > 0.1;
+                    if (diff) { controls.Add(ctrlSample); lastControl = ctrlSample; }
+                }
+                if (hudSample != null)
+                {
+                    bool hdiff = lastHud == null ||
+                        Math.Abs(hudSample[1] - lastHud[1]) > 0.01 ||
+                        Math.Abs(hudSample[2] - lastHud[2]) > 0.015 ||
+                        Math.Abs(hudSample[3] - lastHud[3]) > 0.02 ||
+                        hudSample[4] != lastHud[4] || hudSample[5] != lastHud[5] || hudSample[6] != lastHud[6] ||
+                        hudSample[7] != lastHud[7] || hudSample[8] != lastHud[8] || hudSample[9] != lastHud[9] ||
+                        hudSample[10] != lastHud[10] || hudSample[11] != lastHud[11];
+                    if (hdiff) { hudSamples.Add(hudSample); lastHud = hudSample; }
+                }
+            }
+
             if (route.Count > 0 && (long)time - route[^1].Ms < 200) continue;
             var c = stream.PlayerControl;
-            if (stream.ControlGhost >= 0 && stream.ControlGhost < stream.Ghosts.Length &&
-                stream.Ghosts[stream.ControlGhost]?.Player != null && c?.HasPosition == true)
+            var cgRoute = stream.ControlGhost >= 0 && stream.ControlGhost < stream.Ghosts.Length ? stream.Ghosts[stream.ControlGhost] : null;
+            if (cgRoute?.Player != null && c?.HasPosition == true)
                 route.Add(new(time, c.X, c.Y, c.Z, stream.ControlGhost));
+            else if (cgRoute?.Class is "Flier" or "Vehicle" && stream.VehicleControl is { HasPosition: true } rvc)
+                route.Add(new(time, rvc.X, rvc.Y, rvc.Z, stream.ControlGhost));
         }
+        while (pairedDeaths < deathMarks.Count) PairDeath(deathMarks[pairedDeaths++]);
         bool firing = false;
         foreach (var move in rec.Moves)
         {
@@ -98,7 +1039,29 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
         uint end = Math.Max(rec.Packets.Count == 0 ? 0 : rec.Packets.Max(p => p.TimeMs),
                             rec.Moves.Count == 0 ? 0 : rec.Moves.Max(m => m.TimeMs));
         if (warning != null) warning += $" Recovered {recovered} later messages. The event list is partial.";
+        if (rec.Damage.Count > 0)
+            warning = (warning == null ? "" : warning + " ") + $"The file is damaged: skipped {rec.Damage.Sum(d => d.Length)} unreadable bytes in {rec.Damage.Count} place(s).";
+        if (rec.Truncated)
+            warning = (warning == null ? "" : warning + " ") + "The file is cut off: it plays up to where it ends.";
+        var players = stream.Players
+            .OrderBy(kv => kv.Key)
+            .Select(kv => new ScenePlayer(kv.Key, string.IsNullOrWhiteSpace(kv.Value.Name) ? $"Client {kv.Key}" : kv.Value.Name, kv.Value.Team, kv.Value.Skin ?? "base"))
+            .ToList();
+        float[] bounds = float.IsFinite(minX)
+            ? new[] { (float)R2(minX), (float)R2(minY), (float)R2(minZ), (float)R2(maxX), (float)R2(maxY), (float)R2(maxZ) }
+            : new[] { -100f, -100f, 0f, 100f, 100f, 50f };
+        foreach (var s in activeStatics.Values) allStatics.Add(s with { EndMs = end });
+        sounds.Sort((a, b) => a[0].CompareTo(b[0]));
+        var effectShapeSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "lflame", "mflame", "hflame", "flag", "laserhit" };
+        foreach (var fs in stream.ArmorFlameShapes.Values) if (!string.IsNullOrWhiteSpace(fs)) effectShapeSet.Add(fs);
+        var teamNames = new List<string>();
+        int maxTeam = stream.Teams.Count > 0 ? Math.Min(7, stream.Teams.Keys.Max()) : -1;
+        for (int ti = 0; ti <= maxTeam; ti++)
+            teamNames.Add(stream.Teams.TryGetValue(ti, out var tinfo) && !string.IsNullOrWhiteSpace(tinfo.Name) ? tinfo.Name : $"Team {ti}");
+        var scene = new DemoScene(players, allStatics, actors, controls, skyColor, hazeColor, bounds,
+            volumes, palette, terrain, skyDml, sun, weaponShapes, soundFiles, sounds,
+            weaponNames, weaponMounts, packShapes, packNames, packMounts, effectShapeSet.ToList(), hudSamples, teamNames, teamScores, explosions, Gravity);
         return new(end, $"{rec.VersionMajor}.{rec.VersionMinor}", rec.Packets.Count, count, warning,
-            marks.OrderBy(m => m.Ms).ToList(), route);
+            marks.OrderBy(m => m.Ms).ToList(), route, scene, info.Finish(end));
     }
 }

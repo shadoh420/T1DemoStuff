@@ -1,62 +1,67 @@
 # T1 Demo Studio
 
-T1 Demo Studio is a local tool for Starsiege: Tribes client recordings. Use it to find events across recordings, inspect player routes, and export video clips. The studio reads native `.rec` files. It runs in a browser on your computer.
+T1 Demo Studio is a local browser tool for Starsiege: Tribes client recordings (Tribes 1.11 / Format 1.0, Tribes 1.40 / Format 1.1, and Tribes 1.41 / Format 1.2). Use it to watch demos in an interactive 3D WebGL viewer with camera switching (1st person, 3rd person, free cam, overview, and 2D route) and spatialized Tribes audio, find events across recordings, and export MP4 or MKV video clips directly from the studio or from a native Tribes capture.
 
 ## Requirements
 
 - Install the .NET 8 SDK or a compatible newer SDK.
-- Use Edge or Chrome for window capture.
-- For native playback, use a Windows Tribes client that supports `+exec` and `playDemo`. The client needs the mission and its assets.
-- For video capture preparation and clip export, use FFmpeg with H.264 and AAC encoding support. Put FFmpeg on the search path or supply its path. On Windows, the studio can also use the FFmpeg executable in the standard Shotcut installation folder.
+- Use Edge or Chrome.
+- For MP4/MKV clip export and capture preparation, use FFmpeg with H.264 and AAC encoding support. Put FFmpeg on the search path or supply `--ffmpeg`. On Windows, the studio automatically detects FFmpeg and FFprobe in the standard Shotcut installation folder.
+- Optional: for original-engine playback, supply a Windows Tribes installation folder that supports `+exec` and `playDemo`.
 
 ## Start the studio
 
 1. Open a terminal in the project folder.
-2. Run the command below. Replace the example path with your Tribes installation folder.
+2. Run:
 
 ```powershell
-dotnet run --project T1DemoStudio.csproj -- --tribes "C:\Games\Tribes"
+dotnet run --project T1DemoStudio.csproj
 ```
 
-The studio opens a local browser page. Keep the terminal open during the session. You can omit `--tribes` to use the route viewer alone. Use `--ffmpeg "C:\Tools\ffmpeg.exe"` to select an encoder. Use `--no-browser` to show the local address in the terminal.
+Optional flags:
+- `--tribes "C:\Games\Tribes"` to enable **Play in Tribes**
+- `--ffmpeg "C:\Tools\ffmpeg.exe"` to select a specific FFmpeg binary
+- `--no-browser` to print the local address without opening a browser window
 
-To create the Windows executable, run `dotnet build -c Release`. Drop a recording on `bin\Release\net8.0\T1DemoStudio.exe`. If the recording is in a game installation's Recordings folder, the studio can locate Tribes.exe there.
+To build a standalone Windows executable, run `dotnet build -c Release`. Drop `.rec` files directly onto `bin\Release\net8.0\T1DemoStudio.exe`.
 
-## Find a moment
+## 3D Viewer & Camera Switching
 
-1. Drop one or more recordings on the page.
-2. Select an event type or enter search text. The search includes all open recordings.
-3. Select a result. The studio selects the recording and marks five seconds before the event and three seconds after it.
-4. Use the timeline to change the position. Use **Set in** and **Set out** to change the clip limits.
-5. Select **Keep clip** to add the range to the cut list. The studio combines overlapping ranges from the same recording.
-6. Select **Save cut list** to save the ranges from this session.
+Drop one or more `.rec` files onto the page. When a local Tribes installation is detected (via `--tribes`, `TRIBES_HOME`, common Windows install folders, or the **Tribes assets** button in the top bar), the studio loads the original terrain (`.ted`), building interiors (`.dis`), player/weapon/structure models (`.dts`), and textures directly from your local Tribes `base\` archives into the browser WebGL viewer.
 
-To continue in a new session, open the original recordings. Then select **Open cut list**. Select a saved range to return to that clip.
+- **Recorded (`1`)** — follows the original recorded 1st-person player or observer camera.
+- **3rd Person (`2`)** — chase camera behind the focused player. Drag to orbit around the player; scroll to zoom (`3 m`–`60 m`).
+- **1st Person (`3`)** — eye-level POV of any player chosen in the **Focus** dropdown.
+- **Free Cam (`4`)** — fly freely through the match: `WASD` (or arrows) to move, `Space`/`E` up, `Q`/`C` down, `Shift` fast, `Alt` slow, drag to look, scroll to dolly.
+- **Overview (`5`)** — tactical 3D orbit camera centered on the action. Drag to orbit, scroll to zoom.
+- **2D Route (`6`)** — top-down recorded player route map.
+- Press `C` to cycle camera modes, `Space` to play/pause, `M` to mute/unmute, `[` / `]` to set clip in/out, and `Left`/`Right` to jump ±5 seconds.
+- Press `B` (or **◀ Panel**) to collapse the side panel; the choice is remembered. Press `F` (or **Fullscreen**) for fullscreen playback with an auto-hiding transport bar; `Esc` or `F` exits.
+- Players play their stock DTS sequences from the recorded state (run, side, back, jet, fall, crouch, death, piloting), weapons play activation/spin/fire/reload, and jetting armors show their stock `lflame`/`mflame`/`hflame` with exhaust smoke. The first-person weapon is mounted at the armor's hand node relative to its eye, as the game does.
+- The HUD is the stock layout drawn from your installation's own `hudtrans`, `HH_`/`HJ_`, `I_*`, `ammoSh`, `Compass`, `ping` and flag bitmaps and its PFT fonts (`fonts.vol` page bitmaps on 1.11, `.pft.000.png` pages on 1.40).
+- Toggle **Labels**, **Trails**, and **Projectiles**, adjust **FOV**, or control **Volume / Mute** for spatialized 3D Tribes sound effects and voice packs (loaded directly from your local `sound.vol`/`sound.zip` and `voices\` archives).
 
-The route view shows the recorded player from above. A **Midair** event requires a disc or grenade hit report from the server. **Kill** and **Capture** events also use server reports. These reports depend on the server mod. A **Death** event uses a server report or a change in the player state. A **Trigger** event records a button press. A **Midair mention** contains the word “midair” or “mid-air” in game text. This text alone does not confirm a hit.
+## Find a moment & build a cut list
 
-An unsupported packet stops the world index. The status shows the stop time. The studio continues to read input and independent messages from later packets. The event list for this interval can be incomplete.
+1. Select an event type or enter search text across all open recordings.
+2. Select a result to jump there with automatic `-5 s` / `+3 s` clip limits.
+3. Refine with **Set in** / **Set out** and click **Keep clip** to add to the cut list (overlapping ranges merge automatically).
+4. Use **Save cut list** / **Open cut list** to persist cut lists as JSON.
 
-## Capture the game
+Event notes: **Midair**, **Kill**, and **Capture** events come from server reports (mod-dependent). **Death** uses server reports or player ghost state changes. **Trigger** marks local fire-button presses. **Midair mention** matches "midair" / "mid-air" in game text. If an unsupported packet stops world decoding, the studio reports the stop time and continues recovering later messages and input records.
 
-1. For a full capture, set the timeline to zero. For a highlight, select the start of the clip.
-2. Select **Play in Tribes**. The client uses the original game graphics and sound. It advances at increased speed to the selected time.
-3. Select **Record window** in the studio.
-4. Select the capture source in the browser. For game sound, select a source that supports audio. Enable audio sharing in the browser.
-5. Select **Stop capture** at the end of the recording. The browser saves a WebM file. The studio attaches the file to the selected demo.
-6. Close the game before you close the studio. The studio removes its temporary script and recording when the game exits.
+## Export MP4 / MKV clips
 
-The browser and Windows control which sources can supply audio. The studio shows a message if the source has no audio track. A screen share with system audio can include sound from other applications. For long matches, you can record the game in OBS and select **Open capture**. Window capture in the studio keeps the current recording in memory until you stop it.
+### Direct 3D studio export (no capture required)
+1. Pick any camera mode (including **3rd Person** or **Free Cam**), focus player, resolution (`480p` / `720p` / `1080p`), and frame rate (`30 fps` / `60 fps`).
+2. Leave **Export source** on **3D View**, choose **MP4** or **MKV**, and click **Export**. When local Tribes sound archives are available and audio is unmuted, spatialized Tribes sound effects and voice packs are automatically mixed as stereo AAC audio into the exported clip.
+3. To stitch every range in the cut list into a single highlight reel, click **Export cut list**.
 
-## Align and export a clip
-
-1. Find the same event in the demo and in the video.
-2. Subtract the demo time from the video time. Enter the result in **Video time at demo zero**. For example, use `-8` if a demo event at 20 seconds occurs at 12 seconds in the video.
-3. Set the clip limits in demo seconds.
-4. Select **MP4** or **MKV**.
-5. Select **Export**. The browser downloads the clip. The clip contains audio if the source has an audio track.
-
-Use a capture interval made at normal speed. A single time offset cannot correct a speed change or a pause inside that interval. The timeline can seek in the route view and in an attached video. The native client opens a separate window. It reads the recording from the start to rebuild the world.
+### Original-engine capture & export (with original game graphics and sound)
+1. Click **Play in Tribes** to launch the recording in `Tribes.exe` (fast-forwards to the selected timeline position and cleans up temporary files when the game exits).
+2. Click **Record window** to capture via the browser, or record in OBS and click **Open capture**.
+3. Align **Video time at demo zero (s)** if the video and demo start at different times, select **Attached Video** as the export source, choose **MP4** or **MKV**, and click **Export**.
+4. Use **Show 3D view / Show video capture** to switch between the 3D replay and the attached video at any time.
 
 ## Read the index from a terminal
 
@@ -64,7 +69,7 @@ Use a capture interval made at normal speed. A single time offset cannot correct
 dotnet run --project T1DemoStudio.csproj -- --index "C:\Demos\match.rec"
 ```
 
-The command writes JSON to standard output. The index contains milliseconds, event types, message text, route positions, and packet counts. The input limit for the browser is 128 MiB per demo.
+Writes JSON containing metadata, events, route points, and the decoded 3D scene (`Players`, `Statics`, `Actors`, `Controls`, `Bounds`) to standard output. Browser upload limit is 128 MiB per recording.
 
 ## License
 

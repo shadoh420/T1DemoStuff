@@ -35,7 +35,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             public float SignedUF(string n, int bits) => Note(n, r.SignedUnitFloat(bits));
             public string S(string n)
             {
-                string v = r.String();
+                string v = r.String(allowCrcTag: true);
                 if (Shape == null && (n == "shape" || n == "fileName")) Shape = v;
                 if (Description == null && n == "description") Description = v;
                 return Note(n, "\"" + v + "\"");
@@ -90,12 +90,13 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                 case 3:
                 {
                     var a = new TribesArmorData { MaxEnergy = ShapeBaseData(f) };
-                    a.Shape = f.Shape;
-                    f.S("flameShape");
+                    a.Shape = f.Shape; a.Explosion = _shapeExplosion;
+                    string flame = Str(f, "flameShape");
+                    if (!string.IsNullOrWhiteSpace(flame)) ArmorFlameShapes[block] = flame;
                     for (int i = 0; i < AnimCount; i++)
                     {
                         f.S("anim" + i);
-                        if (f.Flag("snd")) f.Block("sound", GSound);
+                        a.AnimSounds[i] = f.Flag("snd") ? f.Block("sound", GSound) : -1;
                         f.Flag("dir"); f.U("view", 4); f.U("prio", 4);
                     }
                     a.MinDamageSpeed = f.F("minDamageSpeed"); a.JetEnergyDrain = f.F("jetEnergyDrain");
@@ -126,12 +127,22 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                     break;
                 case 6:
                     GameBaseData(f);
-                    f.S("shape"); f.I("projType"); f.I("projData"); f.I("mountPoint"); f.Vec("mountOffset"); f.Vec("mountRotation");
-                    f.Flag("firstPerson"); f.I("weaponType"); ImageAmmoTypes[block] = f.I("ammoType");
+                    f.S("shape"); f.I("projType"); f.I("projData");
+                    {
+                        int mountPoint = f.I("mountPoint"); var mo = f.Vec("mountOffset"); var mr = f.Vec("mountRotation");
+                        f.Flag("firstPerson"); int weaponType = f.I("weaponType");
+                        ImageMounts[block] = new[] { mountPoint, mo.X, mo.Y, mo.Z, mr.X, mr.Y, mr.Z, weaponType };
+                    }
+                    ImageAmmoTypes[block] = f.I("ammoType");
                     f.F("activateTime"); f.F("fireTime"); f.F("reloadTime"); f.F("spinUpTime"); f.F("spinDownTime"); f.F("mass");
-                    for (int i = 0; i < 6; i++) f.Block("sfx" + i, GSound);
+                    for (int i = 0; i < 6; i++)
+                    {
+                        int sfx = f.Block("sfx" + i, GSound);
+                        if (i == 1 && sfx >= 0) ImageFireSounds[block] = sfx;
+                    }
                     f.I("lightType"); f.F("lightRadius"); f.F("lightTime"); f.Vec("lightColor");
                     f.F("minEnergy"); f.F("maxEnergy");
+                    if (VersionMinor >= 2) f.U("v12", 8);
                     break;
                 case 7:
                     StaticBaseData(f);
@@ -150,20 +161,20 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                     f.F("maxBank"); f.F("maxPitch"); f.F("lift"); f.F("maxAlt"); f.F("maxVertical"); f.F("accel"); f.F("groundDamageScale");
                     break;
                 case 13:
-                    ProjectileData(f);
+                    ProjectileData(f, group, block);
                     break;
                 case 14:
-                    ProjectileData(f); f.F("rotationPeriod"); f.I("bulletHole"); f.F("tracerLength");
+                    ProjectileData(f, group, block); f.F("rotationPeriod"); f.I("bulletHole"); f.F("tracerLength");
                     break;
                 case 15:
-                    ProjectileData(f); f.F("elasticity"); f.S("smoke");
+                    ProjectileData(f, group, block); f.F("elasticity"); f.S("smoke");
                     break;
                 case 16:
-                    ProjectileData(f); f.I("trailType"); f.S("trail"); f.F("trailLength"); f.F("trailWidth");
+                    ProjectileData(f, group, block); f.I("trailType"); f.S("trail"); f.F("trailLength"); f.F("trailWidth");
                     break;
                 case 17:
                 case 24:
-                    ProjectileData(f); f.S("bitmap"); f.S("hitShape"); f.Flag("detach");
+                    ProjectileData(f, group, block); f.S("bitmap"); f.S("hitShape"); f.Flag("detach");
                     break;
                 case 18:
                     GameBaseData(f); f.S("fileName");
@@ -175,7 +186,12 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                     f.Flag("sustained");
                     break;
                 case GExplosion:
-                    GameBaseData(f); f.S("shape"); f.I("sound"); f.F("timeScale");
+                    GameBaseData(f);
+                    string expShape = Str(f, "shape");
+                    if (!string.IsNullOrWhiteSpace(expShape)) ExplosionShapes[block] = expShape;
+                    int expSnd = f.I("sound");
+                    if (expSnd >= 0) ExplosionSounds[block] = expSnd;
+                    f.F("timeScale");
                     f.Flag("faceCamera"); f.Flag("randomSpin");
                     if (f.Flag("light"))
                     {
@@ -196,17 +212,19 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                     f.I("spawnExplosion"); f.F("p"); f.Flag("explodeOnRest"); f.U("collisionDetail", 2);
                     break;
                 case 23:
-                    ItemData(f);
+                    ItemData(f);   // MineData: hand grenades and mines explode with the ShapeBase explosion
+                    if (_shapeExplosion >= 0) ProjectileExplosions[(group, block)] = _shapeExplosion;
                     break;
                 case 25:
-                    ProjectileData(f); f.F("specialTime"); f.F("seekRadius"); f.F("nonSeekRadius");
+                    ProjectileData(f, group, block); f.F("specialTime"); f.F("seekRadius"); f.F("nonSeekRadius");
                     break;
                 case 26:
+                case 30:
                     GameBaseData(f);
                     break;
                 case 28:
                 case 29:
-                    ProjectileData(f); f.I("divisions"); f.I("segments"); f.I("updateTime"); f.F("skip"); f.F("displaceBias"); f.F("beamWidth"); f.S("bitmap");
+                    ProjectileData(f, group, block); f.I("divisions"); f.I("segments"); f.I("updateTime"); f.F("skip"); f.F("displaceBias"); f.F("beamWidth"); f.S("bitmap");
                     break;
                 default:
                     throw new TribesDecodeException("unknown datablock group " + group, r.Position);
@@ -214,14 +232,15 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
         }
 
         const int AnimCount = 51, FootSoundCount = 15;
+        int _shapeExplosion = -1;
 
-        void GameBaseData(Fields f) { f.SI("mapFilter", 8); f.S("mapIcon"); f.S("description"); }
+        void GameBaseData(Fields f) { f.SI("mapFilter", 8); f.S("mapIcon"); f.S("description"); if (VersionMinor >= 2) f.S("v12"); }
 
         float ShapeBaseData(Fields f)
         {
             GameBaseData(f);
             f.S("shape"); f.S("shield"); f.Block("sfxShield", GSound); f.U("shadowMask", 8);
-            f.Block("explosion", GExplosion); f.Block("damageSkin", GDamageSkin); f.I("debris");
+            _shapeExplosion = f.Block("explosion", GExplosion); f.Block("damageSkin", GDamageSkin); f.I("debris");
             float maxEnergy = f.F("maxEnergy");
             for (int i = 0; i < 16; i++)
                 if (f.Flag("seq" + i)) { f.S("seq"); f.Block("sound", GSound); }
@@ -248,6 +267,13 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
         public readonly System.Collections.Generic.Dictionary<int, TribesItemData> Items =
             new System.Collections.Generic.Dictionary<int, TribesItemData>();
         public readonly System.Collections.Generic.Dictionary<int, int> ImageAmmoTypes = new System.Collections.Generic.Dictionary<int, int>();
+        // Image datablock: [mountPoint, offset x/y/z, rotation x/y/z, weaponType (0 normal, 1 spinning, 2 sustained, 3 disc)].
+        public readonly System.Collections.Generic.Dictionary<int, float[]> ImageMounts = new System.Collections.Generic.Dictionary<int, float[]>();
+        public readonly System.Collections.Generic.Dictionary<int, int> ImageFireSounds = new System.Collections.Generic.Dictionary<int, int>();
+        public readonly System.Collections.Generic.Dictionary<int, int> ExplosionSounds = new System.Collections.Generic.Dictionary<int, int>();
+        public readonly System.Collections.Generic.Dictionary<int, string> ExplosionShapes = new System.Collections.Generic.Dictionary<int, string>();
+        public readonly System.Collections.Generic.Dictionary<int, string> ArmorFlameShapes = new System.Collections.Generic.Dictionary<int, string>();
+        public readonly System.Collections.Generic.Dictionary<(int Group, int Block), int> ProjectileExplosions = new System.Collections.Generic.Dictionary<(int, int), int>();
 
         TribesItemData ItemData(Fields f)
         {
@@ -264,15 +290,18 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             StaticBaseData(f);
             f.F("mass"); f.F("drag"); f.F("density"); f.F("maxSpeed"); f.F("minSpeed"); f.B("visibleDriver"); f.I("driverPose");
             for (int i = 0; i < 6; i++) f.Block("sfx" + i, GSound);
-            for (int i = 0; i < 4; i++) f.Vec("suspension");
+            for (int i = 0; i < 4; i++) f.Raw("suspension", 96);
         }
 
-        void ProjectileData(Fields f)
+        void ProjectileData(Fields f, int group = -1, int block = -1)
         {
             GameBaseData(f);
-            f.S("shape"); f.I("explosion"); f.I("expRand"); f.Flag("collideOwner"); f.I("graceMs"); f.F("radius"); f.F("mass");
+            f.S("shape"); int expId = f.I("explosion");
+            if (group >= 0 && block >= 0 && expId >= 0) ProjectileExplosions[(group, block)] = expId;
+            f.I("expRand"); f.Flag("collideOwner"); f.I("graceMs"); f.F("radius"); f.F("mass");
             f.F("muzzleVel"); f.F("terminalVel"); f.F("accel"); f.F("totalTime"); f.F("liveTime"); f.F("specialTime");
             f.Flag("special"); f.F("lightRange"); f.F("r"); f.F("g"); f.F("b"); f.I("sound"); f.F("explosionRadius");
+            if (VersionMinor >= 2) { f.I("v12a"); f.Raw("v12b", 32); }
         }
     }
 }

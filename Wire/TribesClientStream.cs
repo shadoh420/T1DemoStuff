@@ -9,10 +9,13 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
         public int Index, Tag, Updates;
         public string Class;
         public int Team = -1, DataGroup = -1, DataBlock = -1;
-        public int ControlClient = -1;
+        public int ControlClient = -1, OwnerClient = -1;
+        public int LightCount = -1;
         public bool HasPosition;
         public float X, Y, Z;
         public float RotX, RotY, RotZ;
+        public float VX, VY, VZ;   // Item/Mine velocity (zero at rest)
+        public bool AtRest;
         public string Name;
 
         public TribesSkyData Sky;
@@ -44,7 +47,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
         public int ElapsedMs;
         public bool Exploded, ExplodedHere, HasExplodePosition;
         public float EX, EY, EZ, NX, NY = 0, NZ = 1;
-        public int ExplodeMs = -1;
+        public int ExplodeMs = -1, ExplosionBlock = -1;
         public bool HasEnd, Hit;
         public float EndX, EndY, EndZ;
         public int Shooter = -1, Target = -1;
@@ -71,6 +74,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
         public bool Jetting;
         public int DeathAnimation = -1, Animation = -1;
         public int AnimationVersion;
+        public int MountGhost = -1, MountPoint = -1;
         public readonly TribesItemImage[] Images = new TribesItemImage[8];
         public int Version, ImageVersion;
 
@@ -138,6 +142,8 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             JetSideForceFactor, GroundForce, GroundTraction, MaxJetForwardVelocity, JumpSurfaceMinDot,
             JumpImpulse, Mass, Drag, JetForce, BoxWidth, BoxDepth, BoxNormalHeight, BoxCrouchHeight;
         public bool CanCrouch;
+        public int Explosion = -1;   // ShapeBase explosion, used when the player is blown up
+        public readonly int[] AnimSounds = new int[51];   // animData sound block per animation (-1 none); die anims carry the death cry
 
         public static float Recover(float unit, int bits, float scale = 1f)
         {
@@ -157,7 +163,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
         public float Yaw, Pitch, Energy, Traction;
         public bool HasPosition, Contact, Jetting, Crouching;
         public float X, Y, Z, VX, VY, VZ;
-        public int JumpAge;
+        public int JumpAge, Sensor; // Sensor: control state bits, 1 pinged, 2 jammed
     }
 
     public sealed class TribesObserverControl
@@ -165,6 +171,14 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
         public int Mode = -1, OrbitGhost = -1, Version;
         public float X, Y, Z, RotX, RotY, RotZ, MinDistance, MaxDistance, Distance;
         public bool HasPosition;
+    }
+
+    public sealed class TribesVehicleControl
+    {
+        public float X, Y, Z, RotX, RotY, RotZ;
+        public float Speed, Energy, Damage, Lift, Lateral;
+        public bool HasPosition, Landed;
+        public int Version, Sensor;
     }
 
     public sealed partial class TribesClientStream
@@ -179,7 +193,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
         public event Action<string> MessageReceived;
         public readonly Dictionary<int, TribesPlayerInfo> Players = new Dictionary<int, TribesPlayerInfo>();
         public readonly Dictionary<int, TribesTeamInfo> Teams = new Dictionary<int, TribesTeamInfo>();
-        public string ClientScoreHeading = "";
+        public string ClientScoreHeading = "", TeamScoreHeading = "";
         public int RosterVersion;
         public event Action<TribesSound> SoundReceived;
 
@@ -197,6 +211,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
         public int CommandTargetsVersion;
         public TribesPlayerControl PlayerControl;
         public TribesObserverControl ObserverControl;
+        public TribesVehicleControl VehicleControl;
         public readonly Dictionary<int, TribesArmorData> Armors = new Dictionary<int, TribesArmorData>();
         public int Packets, DataBlocks;
         public bool DataBlocksFinished, GhostAlwaysDone;
@@ -212,10 +227,14 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
         readonly Dictionary<int, Action<Fields>> controlReaders = new Dictionary<int, Action<Fields>>();
 
         public readonly bool WideDataBlockHeader;
+        public readonly int VersionMinor;
 
-        public TribesClientStream(bool wideDataBlockHeader = false)
+        public TribesClientStream(bool wideDataBlockHeader = false) : this(wideDataBlockHeader ? 1 : 0) { }
+
+        public TribesClientStream(int versionMinor)
         {
-            WideDataBlockHeader = wideDataBlockHeader;
+            VersionMinor = versionMinor;
+            WideDataBlockHeader = versionMinor > 0;
             RegisterEvents();
             RegisterGhosts();
         }
@@ -316,6 +335,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
 
         void ReadControl(TribesBitReader r)
         {
+            if (VersionMinor >= 2) r.UInt(27);
             GuiMode = r.Int(3);
             ScoresVisible = r.Flag();
             LastMoveAck = (int)r.UInt(32);

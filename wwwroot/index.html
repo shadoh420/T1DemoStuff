@@ -1,12 +1,166 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>T1 Demo Studio</title><link rel="stylesheet" href="studio.css"><script defer src="studio.js"></script></head>
-<body><header><h1>T1 <span>/</span> Demo Studio</h1><button id="add">Open recordings</button><input id="files" type="file" accept=".rec" multiple hidden></header>
-<main><aside><h2>Recordings</h2><p id="importStatus">Drop .rec files here.</p><div id="library"></div><h2>Find a moment</h2><input id="search" type="search" placeholder="Search all recordings" aria-label="Search events"><select id="kind" aria-label="Event type"><option>All events</option><option>Death</option><option>Midair mention</option><option>Chat</option><option>Trigger</option><option>Message</option><option>Mission</option><option>Notice</option></select><div id="events"></div></aside>
-<section><div class="title"><div><h2 id="name">Open a Tribes recording</h2><small id="details"></small></div><button id="native" disabled>Play in Tribes</button></div>
-<div class="screen"><canvas id="route" width="960" height="460" aria-label="Recorded player route"></canvas><video id="video" playsinline hidden></video><span id="view">Player route</span></div>
-<div class="transport"><button id="play" disabled>Play</button><button id="back" disabled>−5 s</button><button id="forward" disabled>+5 s</button><output id="clock">0:00.0</output><select id="speed" aria-label="Playback speed"><option value=".25">0.25×</option><option value=".5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></div>
-<input type="range" id="time" aria-label="Recording position" min="0" max="1" step=".01" value="0" disabled>
-<div class="strip"><button id="attach" disabled>Open capture</button><input type="file" id="media" accept="video/*,.mkv" hidden><button id="capture" disabled>Record window</button><label>Video time at demo zero (s) <input id="offset" type="number" value="0" step=".1" disabled></label></div>
-<h2>Export clip</h2><div class="strip"><label>From (s) <input id="from" type="number" min="0" step=".1" value="0"></label><button id="markIn" disabled>Set in</button><label>To (s) <input id="to" type="number" min="0" step=".1" value="0"></label><button id="markOut" disabled>Set out</button><select id="format" aria-label="Clip format"><option>MP4</option><option>MKV</option></select><button id="export" disabled>Export</button></div>
-<div class="strip"><button id="keep" disabled>Keep clip</button><button id="saveList" disabled>Save cut list</button><button id="openList">Open cut list</button><input id="cutFile" type="file" accept=".json" hidden></div><div id="clips"></div>
-<p role="status" id="status">Select a recording to show its timeline.</p></section></main></body></html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>T1 Demo Studio</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="studio.css">
+  <script defer src="renderer3d.js"></script>
+  <script defer src="audio.js"></script>
+  <script defer src="studio.js"></script>
+</head>
+<body>
+  <header>
+    <div class="strip compact">
+      <button id="toggleSidebar" aria-controls="sidebar" aria-expanded="true" title="Collapse or expand the recordings and events panel (B)">◀ Panel</button>
+      <h1>T1 <span>/</span> Demo Studio</h1>
+    </div>
+    <div class="strip compact">
+      <button id="tribesFolder" title="Choose your local Tribes installation folder for real terrain, buildings, and models">Tribes assets…</button>
+      <button id="add">Open recordings</button>
+    </div>
+    <input id="files" type="file" accept=".rec" multiple hidden>
+  </header>
+  <main>
+    <aside id="sidebar">
+      <h2>Recordings</h2>
+      <p id="importStatus">Drop .rec files here.</p>
+      <div id="library"></div>
+      <h2>Find a moment</h2>
+      <input id="search" type="search" placeholder="Search all recordings" aria-label="Search events">
+      <select id="kind" aria-label="Event type">
+        <option title="Captures, midairs and the recording player's kills and deaths, as on the timeline">Highlights</option>
+        <option>All events</option>
+        <option>Death</option>
+        <option>Chat</option>
+        <option>Trigger</option>
+        <option>Message</option>
+        <option>Mission</option>
+        <option>Notice</option>
+      </select>
+      <div id="events"></div>
+    </aside>
+    <section>
+      <div class="title">
+        <div>
+          <h2 id="name">Open a Tribes recording</h2>
+          <small id="details"></small>
+        </div>
+        <div class="strip compact">
+          <button id="statsPage" disabled title="Server, missions, players and a stat sheet for this recording">Stats</button>
+          <span id="view">3D Replay</span>
+          <button id="toggleSource" hidden>Show 3D view</button>
+          <button id="native" disabled>Play in Tribes</button>
+        </div>
+      </div>
+
+      <div class="screen">
+        <canvas id="viewport3d" width="960" height="540" aria-label="3D replay view"></canvas>
+        <canvas id="overlay3d" width="960" height="540" aria-label="3D replay HUD and camera controls"></canvas>
+        <canvas id="route" width="960" height="460" aria-label="Recorded player route" hidden></canvas>
+        <video id="video" playsinline hidden></video>
+        <div class="fs-bar" id="fsBar">
+          <button id="fsPlay" title="Play or pause (Space)">Play</button>
+          <button id="fsBack" title="Back 5 seconds (Left)">−5 s</button>
+          <button id="fsForward" title="Forward 5 seconds (Right)">+5 s</button>
+          <input type="range" id="fsTime" aria-label="Recording position (fullscreen)" min="0" max="1" step=".01" value="0">
+          <output id="fsCounts"></output>
+          <output id="fsClock">0:00.0</output>
+          <button id="fsExit" title="Exit fullscreen (F or Esc)">Exit fullscreen</button>
+        </div>
+      </div>
+
+      <div class="strip camera-bar">
+        <label>Camera
+          <select id="camMode" aria-label="Camera mode" disabled>
+            <option value="recorded">Recorded (1)</option>
+            <option value="third">3rd Person (2)</option>
+            <option value="first">1st Person (3)</option>
+            <option value="free">Free Cam (4)</option>
+            <option value="overview">Overview (5)</option>
+            <option value="route2d">2D Route (6)</option>
+          </select>
+        </label>
+        <label>Focus
+          <select id="focusPlayer" aria-label="Focus player" disabled>
+            <option value="-1">Auto player</option>
+          </select>
+        </label>
+        <label class="fov-wrap">FOV <input id="fov" type="range" min="60" max="125" step="1" value="90" disabled title="Horizontal field of view (stock default 90)"></label>
+        <button id="resetCam" disabled>Reset cam</button>
+        <button id="fullscreen" title="Fullscreen playback (F; Esc exits)">Fullscreen</button>
+        <label class="chk"><input id="showHud" type="checkbox" checked> HUD</label>
+        <label class="chk"><input id="showLabels" type="checkbox" checked> IFF</label>
+        <label class="chk"><input id="showTrails" type="checkbox"> Trails</label>
+        <label class="chk"><input id="showProjectiles" type="checkbox" checked> Projectiles</label>
+      </div>
+
+      <div class="transport">
+        <button id="play" disabled>Play</button>
+        <button id="back" disabled>−5 s</button>
+        <button id="forward" disabled>+5 s</button>
+        <button id="mute" title="Mute or unmute demo audio (M)">Mute</button>
+        <label class="vol-wrap">Vol <input id="volume" type="range" min="0" max="1" step=".05" value=".8" aria-label="Volume"></label>
+        <output id="barCounts" title="Team captures or round wins, and kills / deaths, up to the playhead"></output>
+        <output id="clock">0:00.0</output>
+        <select id="speed" aria-label="Playback speed">
+          <option value=".25">0.25×</option>
+          <option value=".5">0.5×</option>
+          <option value="1" selected>1×</option>
+          <option value="2">2×</option>
+          <option value="4">4×</option>
+        </select>
+      </div>
+      <div class="timeline-wrap">
+        <canvas id="timelineTicks" width="960" height="10" aria-hidden="true"></canvas>
+        <input type="range" id="time" aria-label="Recording position" min="0" max="1" step=".01" value="0" disabled>
+      </div>
+
+      <div class="strip">
+        <button id="attach" disabled>Open capture</button>
+        <input type="file" id="media" accept="video/*,.mkv" hidden>
+        <button id="capture" disabled>Record window</button>
+        <label>Video time at demo zero (s) <input id="offset" type="number" value="0" step=".1" disabled></label>
+      </div>
+
+      <h2>Export clip</h2>
+      <div class="strip">
+        <label>From (s) <input id="from" type="number" min="0" step=".1" value="0"></label>
+        <button id="markIn" disabled>Set in</button>
+        <label>To (s) <input id="to" type="number" min="0" step=".1" value="0"></label>
+        <button id="markOut" disabled>Set out</button>
+        <select id="exportSource" aria-label="Export source">
+          <option value="3d">3D View</option>
+          <option value="video" disabled>Attached Video</option>
+        </select>
+        <select id="exportRes" aria-label="Export resolution">
+          <option value="1280x720" selected>720p</option>
+          <option value="1920x1080">1080p</option>
+          <option value="854x480">480p</option>
+        </select>
+        <select id="exportFps" aria-label="Export frame rate">
+          <option value="30" selected>30 fps</option>
+          <option value="60">60 fps</option>
+        </select>
+        <select id="format" aria-label="Clip format">
+          <option>MP4</option>
+          <option>MKV</option>
+        </select>
+        <button id="export" disabled>Export</button>
+        <button id="cancelExport" hidden>Cancel</button>
+      </div>
+
+      <div class="strip">
+        <button id="keep" disabled>Keep clip</button>
+        <button id="exportReel" disabled>Export cut list</button>
+        <button id="saveList" disabled>Save cut list</button>
+        <button id="openList">Open cut list</button>
+        <input id="cutFile" type="file" accept=".json" hidden>
+      </div>
+      <div id="clips"></div>
+      <p role="status" id="status">Select a recording to show its timeline.</p>
+    </section>
+  </main>
+</body>
+</html>

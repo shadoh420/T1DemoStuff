@@ -1,0 +1,2626 @@
+'use strict';
+// Textured WebGL 3D replay renderer + Tribes asset loader + camera switcher for T1 Demo Studio.
+(function (global) {
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const lerpAngle = (a, b, t) => a + Math.atan2(Math.sin(b - a), Math.cos(b - a)) * t;
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+  const mul = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const hypot3 = (x, y, z) => Math.sqrt(x * x + y * y + z * z);
+  const isPow2 = n => n > 0 && (n & (n - 1)) === 0;
+
+  function cameraBasis(yaw, pitch) {
+    const cp = Math.cos(pitch), sp = Math.sin(pitch);
+    const sy = Math.sin(yaw), cy = Math.cos(yaw);
+    const forward = [-sy * cp, cy * cp, sp];
+    const right = [cy, sy, 0];
+    const up = cross(right, forward);
+    return { forward, right, up };
+  }
+
+  // Exact DarkStar Euler rotation (column-major 3x3 for GLSL mat3 * vec3).
+  function tribesEulerMat3(rx, ry, rz) {
+    const sx = Math.sin(rx), cx = Math.cos(rx);
+    const sy = Math.sin(ry), cy = Math.cos(ry);
+    const sz = Math.sin(rz), cz = Math.cos(rz);
+    const r1 = cy * cz, r2 = cy * sz, r3 = sy * cz, r4 = sy * sz;
+    return new Float32Array([
+      r1 - r4 * sx, r2 + r3 * sx, -cx * sy,
+      -cx * sz,     cx * cz,       sx,
+      r3 + r2 * sx, r4 - r1 * sx,  cx * cy
+    ]);
+  }
+  const IDENTITY_MAT3 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+
+  function teamRgb(team) {
+    if (team === 0) return [1.0, 0.37, 0.30];
+    if (team === 1) return [0.28, 0.67, 1.0];
+    if (team === 2) return [0.98, 0.78, 0.25];
+    if (team === 3) return [0.76, 0.45, 1.0];
+    return [0.58, 0.90, 0.78];
+  }
+  function teamCss(team) {
+    const [r, g, b] = teamRgb(team);
+    return `rgb(${Math.round(r * 255)},${Math.round(g * 255)},${Math.round(b * 255)})`;
+  }
+
+  function sampleIndexAt(samples, ms) {
+    let lo = 0, hi = samples.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (samples[mid][0] <= ms) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo - 1;
+  }
+
+  function samplePlayer(actor, ms) {
+    const list = actor.samples;
+    if (!list || !list.length) return null;
+    const i = sampleIndexAt(list, ms);
+    if (i < 0) return null;
+    const a = list[i];
+    const flags = a[6] | 0;
+    if (flags & 16) return null; // deleted
+    let x = a[1], y = a[2], z = a[3], yaw = a[4], pitch = a[5], vx = 0, vy = 0, vz = 0;
+    // Ground distance walked so far: the run cycle phase must follow distance, not time * speed.
+    if (!actor._walk) {
+      const w = actor._walk = new Float64Array(list.length);
+      for (let k = 1; k < list.length; k++) {
+        const d = Math.hypot(list[k][1] - list[k - 1][1], list[k][2] - list[k - 1][2]);
+        w[k] = w[k - 1] + (d < 40 ? d : 0);
+      }
+    }
+    let walk = actor._walk[i];
+    const b = list[i + 1];
+    if (b && !((b[6] | 0) & 16) && b[0] > a[0] && b[0] - a[0] <= 500) {
+      const dx = b[1] - a[1], dy = b[2] - a[2], dz = b[3] - a[3];
+      const dt = (b[0] - a[0]) / 1000;
+      if (hypot3(dx, dy, dz) < 40) {
+        const f = clamp((ms - a[0]) / (b[0] - a[0]), 0, 1);
+        walk = lerp(actor._walk[i], actor._walk[i + 1], f);
+        x = lerp(a[1], b[1], f);
+        y = lerp(a[2], b[2], f);
+        z = lerp(a[3], b[3], f);
+        yaw = lerpAngle(a[4], b[4], f);
+        pitch = lerp(a[5], b[5], f);
+        if (dt > 0.001) { vx = dx / dt; vy = dy / dt; vz = dz / dt; }
+      }
+    }
+    let lastFireMs = -1e9;
+    for (let k = i; k >= 0 && list[i][0] - list[k][0] <= 1500; k--) {
+      if ((list[k][6] | 0) & 128) { lastFireMs = list[k][0]; break; }
+    }
+    // Time since the current dead / jetting state began (drives one-shot die / jet sequences)
+    const stateSince = bit => {
+      let k = i;
+      while (k > 0 && ((list[k - 1][6] | 0) & bit) && list[i][0] - list[k - 1][0] < 10000) k--;
+      return Math.max(0, (ms - list[k][0]) / 1000);
+    };
+    return {
+      ghost: actor.ghost,
+      clientId: actor.clientId,
+      team: actor.team,
+      name: actor.name,
+      shape: actor.shape || 'larmor.dts',
+      skin: actor.skin || 'base',
+      kind: actor.kind,
+      weaponId: a.length > 7 ? (a[7] | 0) : -1,
+      packId: a.length > 8 ? (a[8] | 0) : -1,
+      x, y, z, yaw, pitch, vx, vy, vz,
+      speed: hypot3(vx, vy, vz),
+      dead: !!(flags & 1),
+      jetting: !!(flags & 2),
+      crouching: !!(flags & 4),
+      contact: !!(flags & 8),
+      mounted: !!(flags & 32),
+      hasFlag: !!(flags & 64),
+      fireAgeSec: lastFireMs > -1e8 ? Math.max(0, (ms - lastFireMs) / 1000) : 99,
+      deadSec: (flags & 1) ? stateSince(1) : 0,
+      jetSec: (flags & 2) ? stateSince(2) : 0,
+      walkSec: walk / 8, // run sequences play at 1x at 8 m/s
+      sampleIndex: i
+    };
+  }
+
+  // Stock Tribes armor sequence choice from recorded movement state (main animation thread).
+  // ponytail: no separate "looks" pitch thread; part matrices are world-space so threads can't be layered here.
+  function playerSequence(anim, p, timeSec) {
+    const has = n => anim.sequences.has(n);
+    const pick = (...names) => names.find(has) || null;
+    if (p.dead) {
+      if (p.crouching && has('crouch die')) return ['crouch die', p.deadSec];
+      const dies = [...anim.sequences.keys()].filter(n => n.startsWith('die ')).sort();
+      if (!dies.length) return [null, 0];
+      return [dies[Math.abs((p.clientId | 0) * 31 + (p.ghost | 0)) % dies.length], p.deadSec];
+    }
+    if (p.mounted) return [pick('apc pilot', 'flyer root', 'apc root', 'root'), timeSec];
+    const fwd = [-Math.sin(p.yaw), Math.cos(p.yaw)], right = [Math.cos(p.yaw), Math.sin(p.yaw)];
+    const vF = p.vx * fwd[0] + p.vy * fwd[1], vR = p.vx * right[0] + p.vy * right[1];
+    const ground = Math.hypot(vF, vR);
+    if (p.jetting && has('jet')) return ['jet', p.jetSec];
+    if (!p.contact && ground + Math.abs(p.vz) > 2.5) return [pick('fall', 'fall controlled', 'jump run'), 99];
+    const walk = p.walkSec || 0;
+    if (p.crouching) {
+      if (ground > 0.8) return [pick('crouch forward', 'run'), walk];
+      return [pick('crouch root', 'root'), timeSec];
+    }
+    if (ground > 0.8) {
+      if (Math.abs(vR) > Math.abs(vF) * 1.2 && has('side left')) return ['side left', (vR < 0 ? 1 : -1) * walk];
+      return vF >= 0 ? [pick('run'), walk] : [pick('runback', 'run'), walk];
+    }
+    return [pick('root'), timeSec];
+  }
+
+  // Stock compass line table (FearGui::CompassHud 004e7e5c, in pixels from the 64 px bitmap centre): N, E, the E bar,
+  // W, S and the four diagonal ticks.
+  const COMPASS_GLYPHS = [
+    [-2, -18, -2, -24, 2, -18, 2, -24],
+    [18, 2, 18, -2, 24, -2, 24, 2],
+    [21, -2, 21, 2],
+    [-24, 4, -18, 2, -24, 0, -18, -2, -24, -4],
+    [2, 20, 1, 19, -1, 19, -2, 20, -2, 21, -1, 22, 1, 22, 2, 23, 2, 24, 1, 25, -1, 25, -2, 24],
+    [15, -14, 19, -18], [15, 14, 19, 18], [-14, 14, -18, 18], [-14, -14, -18, -18],
+  ];
+
+  // One-pixel palette line between integer HUD points, both ends drawn, in the current fill style.
+  function hudLine(ctx, x0, y0, x1, y1) {
+    const n = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0));
+    for (let i = 0; i <= n; i++) {
+      const t = n ? i / n : 0;
+      ctx.fillRect(Math.round(x0 + (x1 - x0) * t), Math.round(y0 + (y1 - y0) * t), 1, 1);
+    }
+  }
+
+  // Weapon image sequences: activation on switch, fire on shot, then reload; chaingun spins while firing.
+  // Stock image state sequences (ImageStateMachine): Activate plays "activation"; a disc type (weaponType 3) then
+  // reloads (the disc slides into the front cradle) and is Ready with the "spin" thread turning the loaded disc; Fire
+  // plays "fire", then Reload holds "reload"'s end pose. A spinning type (1) runs "spin" only while firing.
+  function weaponPose(anim, fireAge, switchAge, timeSec, weaponType = 0, ammo = -1) {
+    if (!anim) return null;
+    const seq = n => anim.sequences.get(n);
+    const act = seq('activation'), fire = seq('fire'), reload = seq('reload'), spin = seq('spin'), ambient = seq('ambient');
+    const actDur = act ? act.duration : 0;
+    if (act && switchAge < actDur) return samplePose(anim, 'activation', switchAge);
+    const firedSinceSwitch = fireAge < switchAge;
+    if (weaponType === 3 && reload && !firedSinceSwitch && switchAge < actDur + reload.duration)
+      return samplePose(anim, 'reload', switchAge - actDur);
+    if (fire && fireAge < fire.duration) return samplePose(anim, 'fire', fireAge);
+    if (weaponType === 3 && ammo === 0 && fire) return samplePose(anim, 'fire', fire.duration); // NoAmmo: nothing loaded
+    if (reload && fire && fireAge < fire.duration + reload.duration) return samplePose(anim, 'reload', fireAge - fire.duration);
+    if (spin && (weaponType === 3 || (weaponType === 1 && fireAge < 0.9))) return samplePose(anim, 'spin', timeSec);
+    if (reload && (firedSinceSwitch || weaponType === 3)) return samplePose(anim, 'reload', reload.duration);
+    if (ambient && ambient.cyclic) return samplePose(anim, 'ambient', timeSec);
+    if (act) return samplePose(anim, 'activation', actDur);
+    return null;
+  }
+
+  function sampleHud(hudSamples, ms) {
+    if (!hudSamples || !hudSamples.length) return null;
+    const i = sampleIndexAt(hudSamples, ms);
+    if (i < 0) return null;
+    const a = hudSamples[i];
+    const b = hudSamples[i + 1];
+    let health = a[1], energy = a[2], damageFlash = a[3];
+    if (b && b[0] > a[0] && b[0] - a[0] <= 300) {
+      const f = clamp((ms - a[0]) / (b[0] - a[0]), 0, 1);
+      health = lerp(a[1], b[1], f);
+      energy = lerp(a[2], b[2], f);
+      damageFlash = lerp(a[3], b[3], f);
+    }
+    const fireCount = a[10] | 0;
+    let lastFireMs = -1e9;
+    if (fireCount > 0) {
+      let k = i;
+      while (k > 0 && (hudSamples[k - 1][10] | 0) === fireCount) k--;
+      if (k > 0 || (hudSamples[0][10] | 0) > 0) lastFireMs = hudSamples[k][0];
+    }
+    let sw = i;
+    while (sw > 0 && (hudSamples[sw - 1][4] | 0) === (a[4] | 0) && a[0] - hudSamples[sw - 1][0] < 3000) sw--;
+    const switchAgeSec = sw > 0 && (hudSamples[sw - 1][4] | 0) !== (a[4] | 0) ? Math.max(0, (ms - hudSamples[sw][0]) / 1000) : 99;
+    return {
+      switchAgeSec,
+      health: clamp(health, 0, 1),
+      energy: clamp(energy, 0, 1),
+      damageFlash: clamp(damageFlash, 0, 1),
+      weaponId: a[4] | 0,
+      ammo: a[5] | 0,
+      packId: a[6] | 0,
+      grenades: a[7] | 0,
+      mines: a[8] | 0,
+      kit: a[9] | 0,
+      fireCount,
+      fireAgeSec: lastFireMs > -1e8 ? Math.max(0, (ms - lastFireMs) / 1000) : 99,
+      sensor: a[11] | 0, // control state sensor bits: 1 pinged, 2 jammed
+      sensorSec: (() => { let k = i; while (k > 0 && (hudSamples[k - 1][11] | 0) === (a[11] | 0)) k--; return Math.max(0, (ms - hudSamples[k][0]) / 1000); })()
+    };
+  }
+
+  function sampleTeamScores(teamNames, teamScores, ms) {
+    if (!teamScores || !teamScores.length) return [];
+    const cur = new Map();
+    for (const s of teamScores) {
+      if (s[0] > ms) break;
+      cur.set(s[1] | 0, s[2] | 0);
+    }
+    const out = [];
+    for (const [tid, score] of [...cur.entries()].sort((a, b) => a[0] - b[0])) {
+      const raw = (teamNames && teamNames[tid]) || `T${tid}`;
+      const words = raw.trim().split(/\s+/).filter(Boolean);
+      const abbr = words.length >= 2 ? words.map(w => w[0]).join('').toUpperCase().slice(0, 3) : raw.toUpperCase().slice(0, 3);
+      out.push({ team: tid, name: raw, abbr, score });
+    }
+    return out;
+  }
+
+  function stripWaveTag(text) {
+    return (text || '').replace(/~w[A-Za-z0-9_.\-/]+/g, '').replace(/<[^>]+>/g, '').trim();
+  }
+
+  // The flag status sprites (1.11 .bmp and 1.40 .png) carry no transparency: pure black is the background.
+  function keyBlack(bmp) {
+    const c = new OffscreenCanvas(bmp.width, bmp.height), g = c.getContext('2d');
+    g.drawImage(bmp, 0, 0); bmp.close();
+    const img = g.getImageData(0, 0, c.width, c.height), d = img.data;
+    for (let i = 0; i < d.length; i += 4) if (d[i] <= 2 && d[i + 1] <= 2 && d[i + 2] <= 2) d[i + 3] = 0;
+    g.putImageData(img, 0, 0);
+    return createImageBitmap(c);
+  }
+
+  function sampleVehicle(actor, ms) {
+    const list = actor.samples;
+    if (!list || !list.length) return null;
+    const i = sampleIndexAt(list, ms);
+    if (i < 0) return null;
+    const a = list[i];
+    const hasFull = a.length >= 8;
+    const flags = (hasFull ? a[7] : a[6]) | 0;
+    if (flags & 16) return null;
+    let x = a[1], y = a[2], z = a[3], rotZ = a[4], rotX = hasFull ? a[5] : 0, rotY = hasFull ? a[6] : a[5];
+    let vx = 0, vy = 0, vz = 0;
+    const b = list[i + 1];
+    if (b && !(((b.length >= 8 ? b[7] : b[6]) | 0) & 16) && b[0] > a[0] && b[0] - a[0] <= 500) {
+      const dx = b[1] - a[1], dy = b[2] - a[2], dz = b[3] - a[3];
+      const dt = (b[0] - a[0]) / 1000;
+      if (hypot3(dx, dy, dz) < 80) {
+        const f = clamp((ms - a[0]) / (b[0] - a[0]), 0, 1);
+        x = lerp(a[1], b[1], f);
+        y = lerp(a[2], b[2], f);
+        z = lerp(a[3], b[3], f);
+        rotZ = lerpAngle(a[4], b[4], f);
+        if (hasFull && b.length >= 8) {
+          rotX = lerpAngle(a[5], b[5], f);
+          rotY = lerpAngle(a[6], b[6], f);
+        }
+        if (dt > 0.001) { vx = dx / dt; vy = dy / dt; vz = dz / dt; }
+      }
+    }
+    return {
+      ghost: actor.ghost,
+      team: actor.team,
+      name: actor.name,
+      shape: actor.shape || 'flyer',
+      x, y, z, rotX, rotY, rotZ, yaw: rotZ, pitch: rotX,
+      speed: hypot3(vx, vy, vz),
+      jetting: false,
+      dead: false
+    };
+  }
+
+  function sampleProjectile(actor, ms, gravity) {
+    const list = actor.samples;
+    if (!list || !list.length) return null;
+    const i = sampleIndexAt(list, ms);
+    if (i < 0) return null;
+    const a = list[i];
+    const flags = a[7] | 0;
+    if (flags & 16) return null;
+    const age = (ms - a[0]) / 1000;
+    const exploded = !!(flags & 1);
+    const isBeam = !!(flags & 2);
+    if (exploded) {
+      if (age > 0.28) return null;
+      return { cls: actor.class, shape: actor.shape || '', x: a[1], y: a[2], z: a[3], exploded: true, flash: 1 - age / 0.28 };
+    }
+    const resting = !!(flags & 4); // grenade, mortar or hand grenade lying still
+    if (age > 6.0 && !resting) return null;
+    if (isBeam) {
+      if (age > 0.35) return null;
+      return { cls: actor.class, shape: actor.shape || '', x: a[1], y: a[2], z: a[3], ex: a[4], ey: a[5], ez: a[6], beam: true };
+    }
+    const lobbed = actor.class === 'Grenade' || actor.class === 'Mine';
+    const g = lobbed && !resting ? gravity : 0.0; // the mission's, as the indexer used
+    let x = a[1] + a[4] * age;
+    let y = a[2] + a[5] * age;
+    let z = a[3] + a[6] * age + 0.5 * g * age * age;
+    const next = list[i + 1];
+    // No terrain or bounces here: distribute only the endpoint discrepancy across the span so a true ballistic
+    // arc keeps its real speed and shape while still arriving at the next server position without a jump.
+    if (lobbed && !resting && next && next[0] > a[0] && !(next[7] & 16)) {
+      const span = (next[0] - a[0]) / 1000;
+      const w = Math.min(1, age / span);
+      x += (next[1] - (a[1] + a[4] * span)) * w;
+      y += (next[2] - (a[2] + a[5] * span)) * w;
+      z += (next[3] - (a[3] + a[6] * span + 0.5 * g * span * span)) * w;
+    }
+    return { cls: actor.class, shape: actor.shape || '', x, y, z, vx: a[4], vy: a[5], vz: a[6] + g * age, age, exploded: false, beam: false };
+  }
+
+  function sampleControl(controls, ms) {
+    if (!controls || !controls.length) return null;
+    const i = sampleIndexAt(controls, ms);
+    if (i < 0) return null;
+    const a = controls[i];
+    const b = controls[i + 1];
+    let x = a[3], y = a[4], z = a[5], yaw = a[6], pitch = a[7], dist = a[9];
+    if (b && b[1] === a[1] && b[2] === a[2] && b[8] === a[8] && b[0] > a[0] && b[0] - a[0] <= 250) {
+      const d = hypot3(b[3] - a[3], b[4] - a[4], b[5] - a[5]);
+      if (d < 25) {
+        const f = clamp((ms - a[0]) / (b[0] - a[0]), 0, 1);
+        x = lerp(a[3], b[3], f);
+        y = lerp(a[4], b[4], f);
+        z = lerp(a[5], b[5], f);
+        yaw = lerpAngle(a[6], b[6], f);
+        pitch = lerp(a[7], b[7], f);
+        dist = lerp(a[9], b[9], f);
+      }
+    }
+    return { kind: a[1] | 0, ghost: a[2] | 0, x, y, z, yaw, pitch, targetGhost: a[8] | 0, orbitDist: dist };
+  }
+
+  function pushTri(out, a, b, c, col) {
+    out.push(a[0], a[1], a[2], col[0], col[1], col[2],
+             b[0], b[1], b[2], col[0], col[1], col[2],
+             c[0], c[1], c[2], col[0], col[1], col[2]);
+  }
+  function pushBox(out, cx, cy, cz, sx, sy, sz, yaw, col) {
+    const hx = sx * 0.5, hy = sy * 0.5, hz = sz * 0.5;
+    const c = Math.cos(yaw), s = Math.sin(yaw);
+    const xf = (lx, ly, lz) => [cx + lx * c - ly * s, cy + lx * s + ly * c, cz + lz];
+    const p = [
+      xf(-hx, -hy, -hz), xf(hx, -hy, -hz), xf(hx, hy, -hz), xf(-hx, hy, -hz),
+      xf(-hx, -hy,  hz), xf(hx, -hy,  hz), xf(hx, hy,  hz), xf(-hx, hy,  hz)
+    ];
+    const top = [col[0] * 1.12, col[1] * 1.12, col[2] * 1.12];
+    const side1 = [col[0] * 0.90, col[1] * 0.90, col[2] * 0.90];
+    const side2 = [col[0] * 0.72, col[1] * 0.72, col[2] * 0.72];
+    const bot = [col[0] * 0.52, col[1] * 0.52, col[2] * 0.52];
+    pushTri(out, p[4], p[5], p[6], top); pushTri(out, p[4], p[6], p[7], top);
+    pushTri(out, p[0], p[2], p[1], bot); pushTri(out, p[0], p[3], p[2], bot);
+    pushTri(out, p[0], p[1], p[5], side1); pushTri(out, p[0], p[5], p[4], side1);
+    pushTri(out, p[2], p[3], p[7], side1); pushTri(out, p[2], p[7], p[6], side1);
+    pushTri(out, p[1], p[2], p[6], side2); pushTri(out, p[1], p[6], p[5], side2);
+    pushTri(out, p[3], p[0], p[4], side2); pushTri(out, p[3], p[4], p[7], side2);
+  }
+  function pushLine(out, a, b, col) {
+    out.push(a[0], a[1], a[2], col[0], col[1], col[2],
+             b[0], b[1], b[2], col[0], col[1], col[2]);
+  }
+
+  function parseBatches(buf, offset = 0) {
+    const dv = new DataView(buf);
+    const td = new TextDecoder();
+    let p = offset;
+    const count = dv.getUint32(p, true); p += 4;
+    const batches = [];
+    for (let i = 0; i < count; i++) {
+      const nameLen = dv.getUint16(p, true); p += 2;
+      const texName = td.decode(new Uint8Array(buf, p, nameLen)); p += nameLen;
+      const flags = dv.getUint8(p); p += 2; // flags + reserved
+      const vCount = dv.getUint32(p, true); p += 4;
+      const iCount = dv.getUint32(p, true); p += 4;
+      const vBytes = vCount * 9 * 4;
+      const verts = new Float32Array(buf.slice(p, p + vBytes)); p += vBytes;
+      const iBytes = iCount * 4;
+      const indices = new Uint32Array(buf.slice(p, p + iBytes)); p += iBytes;
+      batches.push({ texName, flags, vCount, iCount, verts, indices });
+    }
+    return { batches, nextOffset: p };
+  }
+
+  // Optional "ANM1" block after a shape's batches (see TribesGameFiles.TryBuildAnimatedShapeBinary):
+  // per-vertex rigid part indices + rest pose + sampled DTS sequences as per-part 3x4 row matrices.
+  const MAX_PARTS = 64;
+  function parseShapeAnim(buf, p, batches) {
+    if (buf.byteLength < p + 8) return null;
+    const dv = new DataView(buf);
+    if (String.fromCharCode(dv.getUint8(p), dv.getUint8(p + 1), dv.getUint8(p + 2), dv.getUint8(p + 3)) !== 'ANM1') return null;
+    p += 4;
+    const parts = dv.getUint32(p, true); p += 4;
+    const nodeCount = dv.getUint8(p); p += 1;
+    const nodes = new Map();
+    for (let k = 0; k < nodeCount; k++) {
+      const len = dv.getUint8(p); p += 1;
+      nodes.set(new TextDecoder().decode(new Uint8Array(buf, p, len)), parts + k); p += len;
+    }
+    const n = (parts + nodeCount) * 12;
+    const readF = count => { const a = new Float32Array(count); for (let i = 0; i < count; i++, p += 4) a[i] = dv.getFloat32(p, true); return a; };
+    const rest = readF(n);
+    for (const b of batches) {
+      const a = new Float32Array(b.vCount);
+      for (let i = 0; i < b.vCount; i++, p += 2) a[i] = dv.getUint16(p, true);
+      b.parts = a;
+    }
+    const seqCount = dv.getUint32(p, true); p += 4;
+    const td = new TextDecoder();
+    const sequences = new Map();
+    for (let s = 0; s < seqCount; s++) {
+      const len = dv.getUint16(p, true); p += 2;
+      const name = td.decode(new Uint8Array(buf, p, len)).toLowerCase(); p += len;
+      const duration = dv.getFloat32(p, true); p += 4;
+      const cyclic = dv.getUint8(p) === 1; p += 1;
+      const frameCount = dv.getUint16(p, true); p += 2;
+      const frames = [];
+      for (let f = 0; f < frameCount; f++) frames.push(readF(n));
+      if (!sequences.has(name)) sequences.set(name, { name, duration, cyclic, frames });
+    }
+    return { parts, nodes, rest, sequences, scratch: new Float32Array(n) };
+  }
+
+  // Optional "MRF1" block: whole-mesh frames of a cel-animated DTS (jet flames). Returns frame timing.
+  function parseShapeMorph(buf, p, batches) {
+    if (buf.byteLength < p + 13) return null;
+    const dv = new DataView(buf);
+    if (String.fromCharCode(dv.getUint8(p), dv.getUint8(p + 1), dv.getUint8(p + 2), dv.getUint8(p + 3)) !== 'MRF1') return null;
+    p += 4;
+    const frameCount = dv.getUint32(p, true); p += 4;
+    const duration = dv.getFloat32(p, true); p += 4;
+    const cyclic = dv.getUint8(p) === 1; p += 1;
+    for (const b of batches) b.frames = [];
+    for (let f = 0; f < frameCount; f++) {
+      for (const b of batches) {
+        const n = b.vCount * 9;
+        b.frames.push(new Float32Array(buf.slice(p, p + n * 4))); p += n * 4;
+      }
+    }
+    return { frameCount, duration, cyclic };
+  }
+  function morphFrame(morph, timeSec) {
+    let u = timeSec / Math.max(0.001, morph.duration);
+    u = morph.cyclic ? u - Math.floor(u) : clamp(u, 0, 1);
+    return Math.min(morph.frameCount - 1, Math.floor(u * (morph.cyclic ? morph.frameCount : morph.frameCount - 1) + (morph.cyclic ? 0 : 0.5)));
+  }
+
+  // Shape-space 3x4 row matrix of a mount node ('dummy eye', 'dummy hand', 'dummy midback', 'dummy lowback', 'dummy muzzle').
+  function nodeMatrix(anim, pose, key) {
+    const slot = anim && anim.nodes.get(key);
+    if (slot == null) return null;
+    const m = (pose || anim.rest).subarray(slot * 12, slot * 12 + 12);
+    return (m[0] === 0 && m[5] === 0 && m[10] === 0 && m[3] === 0) ? null : m;
+  }
+  const xformPoint = (m, v) => [m[0] * v[0] + m[1] * v[1] + m[2] * v[2] + m[3], m[4] * v[0] + m[5] * v[1] + m[6] * v[2] + m[7], m[8] * v[0] + m[9] * v[1] + m[10] * v[2] + m[11]];
+  // Column-major mat3 product a*b (GLSL layout, as tribesEulerMat3 returns) and row-matrix rotation -> column-major.
+  function mat3Mul(a, b) {
+    const o = new Float32Array(9);
+    for (let c = 0; c < 3; c++) for (let r = 0; r < 3; r++)
+      o[c * 3 + r] = a[r] * b[c * 3] + a[3 + r] * b[c * 3 + 1] + a[6 + r] * b[c * 3 + 2];
+    return o;
+  }
+  const rowsToMat3 = m => new Float32Array([m[0], m[4], m[8], m[1], m[5], m[9], m[2], m[6], m[10]]);
+  const mat3Apply = (r, v) => [r[0] * v[0] + r[3] * v[1] + r[6] * v[2], r[1] * v[0] + r[4] * v[1] + r[7] * v[2], r[2] * v[0] + r[5] * v[1] + r[8] * v[2]];
+
+  // Stock image local transform (Player_getImageMountTransform): Euler(mountRotation) at mountOffset, inside the
+  // mount frame (pos, rot). mount = [mountPoint, ox, oy, oz, rx, ry, rz] from the image datablock.
+  // ponytail: WeaponPullback (server-side, added to oy for mount point 0) is not in the recording, so it stays 0.
+  function imageLocal(mount, pos, rot) {
+    if (!mount) return [pos, rot];
+    return [add(pos, mat3Apply(rot, [mount[1], mount[2], mount[3]])), mat3Mul(rot, tribesEulerMat3(mount[4], mount[5], mount[6]))];
+  }
+
+  // Stock run time transition (RenderInstance.StartTransition, 0.12 s): when a player's sequence changes, blend from the
+  // last drawn pose. State lives on the actor; a seek (time going back or jumping over 250 ms) cuts without a blend.
+  // Returns a per-actor buffer, so callers may keep it while other players reuse anim.scratch.
+  function blendTransition(holder, seqName, pose, ms) {
+    if (!pose) return pose;
+    const n = pose.length;
+    let st = holder._seqBlend;
+    if (!st || st.prev.length !== n)
+      st = holder._seqBlend = { seq: seqName, start: -1e9, last: -1e9, prev: new Float32Array(n), from: new Float32Array(n), out: new Float32Array(n) };
+    const continuous = ms >= st.last && ms - st.last < 250;
+    if (seqName !== st.seq) {
+      st.start = continuous ? ms : -1e9;
+      if (continuous) st.from.set(st.prev);
+      st.seq = seqName;
+    }
+    st.last = ms;
+    const f = (ms - st.start) / 120;
+    if (f >= 1) st.out.set(pose);
+    else {
+      const a = st.from, out = st.out;
+      for (let o = 0; o < n; o += 12) {
+        const aHidden = a[o] === 0 && a[o + 5] === 0 && a[o + 10] === 0 && a[o + 1] === 0;
+        const bHidden = pose[o] === 0 && pose[o + 5] === 0 && pose[o + 10] === 0 && pose[o + 1] === 0;
+        const src = (aHidden || bHidden) ? (f < 0.5 ? a : pose) : null;
+        for (let k = 0; k < 12; k++) out[o + k] = src ? src[o + k] : a[o + k] + (pose[o + k] - a[o + k]) * f;
+      }
+    }
+    st.prev.set(st.out);
+    return st.out;
+  }
+
+  // Pose at sequence time (seconds). Cyclic sequences wrap; one-shots clamp on their last frame.
+  function samplePose(anim, seqName, timeSec) {
+    const seq = seqName && anim.sequences.get(seqName);
+    if (!seq) return anim.rest;
+    const fc = seq.frames.length;
+    let u = timeSec / Math.max(0.001, seq.duration);
+    u = seq.cyclic ? u - Math.floor(u) : clamp(u, 0, 1);
+    const fpos = u * (seq.cyclic ? fc : fc - 1);
+    const i0 = Math.min(fc - 1, Math.floor(fpos));
+    const i1 = seq.cyclic ? (i0 + 1) % fc : Math.min(fc - 1, i0 + 1);
+    const f = fpos - Math.floor(fpos);
+    const a = seq.frames[i0], b = seq.frames[i1], out = anim.scratch;
+    const slots = anim.parts + anim.nodes.size;
+    for (let p = 0; p < slots; p++) {
+      const o = p * 12;
+      // Hidden parts are zero matrices: switch visibility discretely instead of shrinking.
+      const aHidden = a[o] === 0 && a[o + 5] === 0 && a[o + 10] === 0 && a[o + 1] === 0;
+      const bHidden = b[o] === 0 && b[o + 5] === 0 && b[o + 10] === 0 && b[o + 1] === 0;
+      const src = (aHidden || bHidden) ? (f < 0.5 ? a : b) : null;
+      for (let k = 0; k < 12; k++) out[o + k] = src ? src[o + k] : a[o + k] + (b[o + k] - a[o + k]) * f;
+    }
+    return out;
+  }
+
+  function parseTerrainBinary(buf) {
+    const dv = new DataView(buf);
+    let p = 0;
+    const cellCount = dv.getUint32(p, true); p += 4;
+    const cells = [];
+    for (let i = 0; i < cellCount; i++) {
+      cells.push([dv.getFloat32(p, true), dv.getFloat32(p + 4, true)]);
+      p += 8;
+    }
+    const { batches } = parseBatches(buf, p);
+    return { cells, batches };
+  }
+
+  function createGlContext(canvas) {
+    const gl = canvas.getContext('webgl', { antialias: true, preserveDrawingBuffer: true, alpha: false });
+    if (!gl) return null;
+    const uintExt = gl.getExtension('OES_element_index_uint');
+    const anisoExt = gl.getExtension('EXT_texture_filter_anisotropic') || gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic');
+
+    const compile = (type, src) => {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(sh));
+      return sh;
+    };
+    const link = (vs, fs) => {
+      const prog = gl.createProgram();
+      gl.attachShader(prog, compile(gl.VERTEX_SHADER, vs));
+      gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fs));
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(prog));
+      return prog;
+    };
+
+    // 1. Sky gradient shader
+    const skyProg = link(`
+      attribute vec2 aClip;
+      varying vec2 vClip;
+      void main() { vClip = aClip; gl_Position = vec4(aClip, 0.9999, 1.0); }`, `
+      precision mediump float;
+      uniform vec3 uForward, uRight, uUp, uSkyColor, uHazeColor, uSunDir;
+      uniform vec2 uInvScale;
+      varying vec2 vClip;
+      void main() {
+        vec3 dir = normalize(uForward + uRight * (vClip.x * uInvScale.x) + uUp * (vClip.y * uInvScale.y));
+        float elev = clamp(dir.z * 2.2, 0.0, 1.0);
+        vec3 col = mix(uHazeColor, uSkyColor, pow(elev, 0.65));
+        float sunAmt = max(0.0, dot(dir, uSunDir));
+        col += vec3(1.0, 0.95, 0.80) * pow(sunAmt, 48.0) * 0.45;
+        gl_FragColor = vec4(col, 1.0);
+      }`);
+    const skyBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, skyBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+
+    // 2. Textured lit mesh shader (terrain, interiors, DTS models)
+    const texProg = link(`
+      attribute vec3 aPos;
+      attribute vec3 aNormal;
+      attribute vec2 aUv;
+      attribute float aShade;
+      attribute float aPart;
+      uniform vec4 uParts[${MAX_PARTS * 3}];
+      uniform float uSkinned;
+      uniform vec3 uModelPos;
+      uniform mat3 uModelRot;
+      uniform vec3 uEye, uRight, uUp, uForward;
+      uniform vec2 uScale;
+      uniform vec2 uClip; // near, far (viewmodel pass uses its own tight range)
+      varying vec2 vUv;
+      varying vec3 vNormal;
+      varying float vDist;
+      varying float vShade;
+      uniform float uLightMap; // terrain: aShade is the stock light map word R G B (4 bits each), or -1 without one
+      varying vec3 vLight;
+      void main() {
+        vec3 lp = aPos;
+        vec3 ln = aNormal;
+        if (uSkinned > 0.5) {
+          int pi = int(aPart + 0.5) * 3;
+          vec4 r0 = uParts[pi], r1 = uParts[pi + 1], r2 = uParts[pi + 2];
+          lp = vec3(dot(r0.xyz, aPos) + r0.w, dot(r1.xyz, aPos) + r1.w, dot(r2.xyz, aPos) + r2.w);
+          ln = vec3(dot(r0.xyz, aNormal), dot(r1.xyz, aNormal), dot(r2.xyz, aNormal));
+        }
+        vec3 worldPos = uModelPos + uModelRot * lp;
+        vec3 d = worldPos - uEye;
+        float z = dot(d, uForward);
+        float near = uClip.x;
+        float far = uClip.y;
+        float ndcZ = (z * (far + near) - 2.0 * far * near) / (far - near);
+        gl_Position = vec4(dot(d, uRight) * uScale.x, dot(d, uUp) * uScale.y, ndcZ, z);
+        vUv = aUv;
+        vNormal = uModelRot * ln + vec3(0.0, 0.0, 1e-5);
+        vDist = max(0.0, z);
+        vShade = uLightMap > 0.5 ? 1.0 : aShade;
+        vLight = vec3(-1.0);
+        if (uLightMap > 0.5 && uLightMap < 1.5 && aShade >= 0.0)
+          vLight = vec3(floor(aShade / 256.0), mod(floor(aShade / 16.0), 16.0), mod(aShade, 16.0)) / 15.0;
+      }`, `
+      precision mediump float;
+      uniform sampler2D uTex;
+      uniform vec3 uSunDir, uSunCol, uAmbCol, uFogColor, uTint;
+      uniform float uFogStart, uFogEnd, uAlphaCutout;
+      varying vec2 vUv;
+      varying vec3 vNormal;
+      varying float vDist;
+      varying float vShade;
+      varying vec3 vLight;
+      void main() {
+        vec4 tex = texture2D(uTex, vUv);
+        if (uAlphaCutout > 0.0 && tex.a < uAlphaCutout) discard;
+        vec3 lit;
+        if (vLight.x >= 0.0) {
+          // Stock terrain: texture times the baked light map (sun and ambient are in it)
+          lit = tex.rgb * uTint * vLight;
+        } else {
+          vec3 n = normalize(vNormal);
+          float ndl = max(0.0, dot(n, uSunDir));
+          float hemi = 0.5 + 0.5 * n.z;
+          vec3 light = (uAmbCol * (0.76 + 0.24 * hemi) + uSunCol * ndl) * vShade;
+          lit = tex.rgb * uTint * clamp(light, 0.45, 1.38);
+        }
+        float fog = clamp((vDist - uFogStart) / max(1.0, uFogEnd - uFogStart), 0.0, 0.85);
+        gl_FragColor = vec4(mix(lit, uFogColor, fog), tex.a);
+      }`);
+
+    // 3. Untextured color / line shader (trails, beams, explosions, fallback markers)
+    const colProg = link(`
+      attribute vec3 aPos;
+      attribute vec3 aColor;
+      uniform vec3 uEye, uRight, uUp, uForward;
+      uniform vec2 uScale;
+      uniform float uPointSize;
+      varying vec3 vColor;
+      varying float vDist;
+      void main() {
+        vec3 d = aPos - uEye;
+        float z = dot(d, uForward);
+        float near = 0.25;
+        float far = 6000.0;
+        float ndcZ = (z * (far + near) - 2.0 * far * near) / (far - near);
+        gl_Position = vec4(dot(d, uRight) * uScale.x, dot(d, uUp) * uScale.y, ndcZ, z);
+        gl_PointSize = uPointSize;
+        vColor = aColor;
+        vDist = max(0.0, z);
+      }`, `
+      precision mediump float;
+      uniform vec3 uFogColor;
+      uniform float uFogStart, uFogEnd;
+      varying vec3 vColor;
+      varying float vDist;
+      void main() {
+        float fog = clamp((vDist - uFogStart) / max(1.0, uFogEnd - uFogStart), 0.0, 0.88);
+        gl_FragColor = vec4(mix(vColor, uFogColor, fog), 1.0);
+      }`);
+
+    // 4. Textured billboard / volumetric ribbon shader (explosions, shockwaves, smoke, beams, jet glow)
+    const fxProg = link(`
+      attribute vec3 aPos;
+      attribute vec2 aUv;
+      attribute vec4 aColor;
+      uniform vec3 uEye, uRight, uUp, uForward;
+      uniform vec2 uScale;
+      uniform vec2 uClip;
+      varying vec2 vUv;
+      varying vec4 vColor;
+      varying float vDist;
+      void main() {
+        vec3 d = aPos - uEye;
+        float z = dot(d, uForward);
+        float near = uClip.x;
+        float far = uClip.y;
+        float ndcZ = (z * (far + near) - 2.0 * far * near) / (far - near);
+        gl_Position = vec4(dot(d, uRight) * uScale.x, dot(d, uUp) * uScale.y, ndcZ, z);
+        vUv = aUv;
+        vColor = aColor;
+        vDist = max(0.0, z);
+      }`, `
+      precision mediump float;
+      uniform sampler2D uTex;
+      uniform float uFogStart, uFogEnd, uAdditive;
+      varying vec2 vUv;
+      varying vec4 vColor;
+      varying float vDist;
+      void main() {
+        vec4 tex = texture2D(uTex, vUv);
+        float fog = clamp((vDist - uFogStart) / max(1.0, uFogEnd - uFogStart), 0.0, 0.85);
+        vec4 c = tex * vColor;
+        if (uAdditive > 0.5) {
+          c.rgb *= c.a * (1.0 - fog * 0.75);
+          gl_FragColor = vec4(c.rgb, 1.0);
+        } else {
+          c.a *= (1.0 - fog * 0.75);
+          if (c.a < 0.01) discard;
+          gl_FragColor = c;
+        }
+      }`);
+
+    // Fallback 1x1 white texture
+    const whiteTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, whiteTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([188, 194, 190, 255]));
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+    // Soft radial glow texture (fallback if an effect sprite hasn't finished loading)
+    const radSz = 64;
+    const radPx = new Uint8Array(radSz * radSz * 4);
+    for (let y = 0; y < radSz; y++) {
+      for (let x = 0; x < radSz; x++) {
+        const dx = (x + 0.5) / radSz * 2 - 1, dy = (y + 0.5) / radSz * 2 - 1;
+        const r = Math.min(1, Math.hypot(dx, dy));
+        const v = Math.round(Math.pow(1 - r, 2.1) * 255);
+        const o = (y * radSz + x) * 4;
+        radPx[o] = radPx[o + 1] = radPx[o + 2] = 255; radPx[o + 3] = v;
+      }
+    }
+    const radialTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, radialTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, radSz, radSz, 0, gl.RGBA, gl.UNSIGNED_BYTE, radPx);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    const getU = (prog, names) => Object.fromEntries(names.map(n => [n, gl.getUniformLocation(prog, n)]));
+    return {
+      gl, uintExt, anisoExt, whiteTex, radialTex,
+      skyProg, skyBuf, skyAttr: gl.getAttribLocation(skyProg, 'aClip'),
+      skyU: getU(skyProg, ['uForward', 'uRight', 'uUp', 'uSkyColor', 'uHazeColor', 'uSunDir', 'uInvScale']),
+      texProg,
+      texAttr: {
+        pos: gl.getAttribLocation(texProg, 'aPos'),
+        normal: gl.getAttribLocation(texProg, 'aNormal'),
+        uv: gl.getAttribLocation(texProg, 'aUv'),
+        shade: gl.getAttribLocation(texProg, 'aShade'),
+        part: gl.getAttribLocation(texProg, 'aPart')
+      },
+      texU: getU(texProg, ['uModelPos', 'uModelRot', 'uEye', 'uRight', 'uUp', 'uForward', 'uScale', 'uClip', 'uParts', 'uSkinned',
+        'uSunDir', 'uSunCol', 'uAmbCol', 'uFogColor', 'uFogStart', 'uFogEnd', 'uTex', 'uTint', 'uAlphaCutout', 'uLightMap']),
+      colProg,
+      colAttr: [gl.getAttribLocation(colProg, 'aPos'), gl.getAttribLocation(colProg, 'aColor')],
+      colU: getU(colProg, ['uEye', 'uRight', 'uUp', 'uForward', 'uScale', 'uPointSize', 'uFogColor', 'uFogStart', 'uFogEnd']),
+      fxProg,
+      fxAttr: {
+        pos: gl.getAttribLocation(fxProg, 'aPos'),
+        uv: gl.getAttribLocation(fxProg, 'aUv'),
+        color: gl.getAttribLocation(fxProg, 'aColor')
+      },
+      fxU: getU(fxProg, ['uEye', 'uRight', 'uUp', 'uForward', 'uScale', 'uClip', 'uTex', 'uFogStart', 'uFogEnd', 'uAdditive']),
+      fxBuf: gl.createBuffer(),
+      fallbackTriBuf: gl.createBuffer(), fallbackTriCount: 0,
+      fallbackLineBuf: gl.createBuffer(), fallbackLineCount: 0,
+      dynTriBuf: gl.createBuffer(),
+      dynLineBuf: gl.createBuffer()
+    };
+  }
+
+  class ReplayRenderer3D {
+    constructor(glCanvas, hudCanvas) {
+      this.glCanvas = glCanvas;
+      this.hudCanvas = hudCanvas;
+      this.hudCtx = hudCanvas.getContext('2d');
+      try { this.gpu = createGlContext(glCanvas); } catch { this.gpu = null; }
+      this.mode = 'recorded';
+      this.focusClient = -1;
+      this.fov = 90;
+      this.showLabels = true;
+      this.showHud = true;
+      this.showTrails = false; // clean authentic game look by default; toggleable in toolbar
+      this.showStatics = true;
+      this.showProjectiles = true;
+      this.isPlaying = false;
+      this.playbackSpeed = 1;
+      this._timelineRect = null;
+      this._lastDemo = null;
+      this._effectManifest = {};
+      this._hudImages = new Map();
+      this._hudFonts = new Map();
+      this._fxAdditive = new Map();
+      this._fxAlpha = new Map();
+
+      this.chaseYawOffset = 0;
+      this.chasePitchOffset = -0.18;
+      this.chaseDistance = 10;
+      this.overview = { yaw: 0.65, pitch: -0.62, distance: 260 };
+      this.freeCam = { pos: [0, -80, 45], yaw: 0, pitch: -0.25, speed: 65 };
+      this.freeKeys = new Set();
+      this.lastCam = null;
+
+      // Asset GPU cache per demo session
+      this._sessionKey = null;
+      this._terrainGpu = null;
+      this._interiors = new Map(); // disPath -> { batches } | null
+      this._shapes = new Map();    // dtsPath -> { batches } | null
+      this._textures = new Map();  // key -> WebGLTexture
+      this._pendingTextures = new Set();
+      this._texQueue = [];
+      this._texInFlight = 0;
+      this._translucentDraws = [];
+      this._loadToken = 0;
+      this.assetStats = { active: false, terrain: false, interiors: 0, shapes: 0, textures: 0, loading: false };
+
+      this._fallbackDemo = null;
+      this._groundZ = 0;
+      this._bindInputs();
+    }
+
+    _bindInputs() {
+      let drag = null;
+      let scrubTimeline = false;
+      const target = this.hudCanvas;
+      target.tabIndex = 0;
+      const tryScrubAt = (clientX, clientY) => {
+        const r = this._timelineRect;
+        if (!r || !this._lastDemo || !this.showHud || !this.onSeek) return false;
+        const rect = target.getBoundingClientRect();
+        const x = clientX - rect.left, y = clientY - rect.top;
+        if (x >= r.x - 4 && x <= r.x + r.w + 4 && y >= r.y - 6 && y <= r.y + r.h + 6) {
+          const frac = clamp((x - r.x) / Math.max(1, r.w), 0, 1);
+          this.onSeek(frac * (this._lastDemo.duration / 1000));
+          return true;
+        }
+        return false;
+      };
+      target.addEventListener('pointerdown', e => {
+        if (e.button !== 0) return;
+        target.setPointerCapture(e.pointerId);
+        target.focus({ preventScroll: true });
+        if (tryScrubAt(e.clientX, e.clientY)) { scrubTimeline = true; return; }
+        drag = [e.clientX, e.clientY];
+      });
+      const endDrag = () => { drag = null; scrubTimeline = false; };
+      target.addEventListener('pointerup', endDrag);
+      target.addEventListener('pointercancel', endDrag);
+      target.addEventListener('pointermove', e => {
+        if (scrubTimeline) { tryScrubAt(e.clientX, e.clientY); return; }
+        if (!drag) return;
+        const dx = e.clientX - drag[0], dy = e.clientY - drag[1];
+        drag = [e.clientX, e.clientY];
+        if (this.mode === 'free') {
+          this.freeCam.yaw -= dx * 0.005;
+          this.freeCam.pitch = clamp(this.freeCam.pitch - dy * 0.005, -1.52, 1.52);
+        } else if (this.mode === 'third') {
+          this.chaseYawOffset -= dx * 0.006;
+          this.chasePitchOffset = clamp(this.chasePitchOffset - dy * 0.005, -1.25, 0.75);
+        } else if (this.mode === 'overview') {
+          this.overview.yaw -= dx * 0.0055;
+          this.overview.pitch = clamp(this.overview.pitch - dy * 0.0055, -1.48, -0.08);
+        } else if (Math.abs(dx) + Math.abs(dy) > 2) {
+          this.setMode('free');
+          this.freeCam.yaw -= dx * 0.005;
+          this.freeCam.pitch = clamp(this.freeCam.pitch - dy * 0.005, -1.52, 1.52);
+          if (this.onModeChanged) this.onModeChanged('free');
+        }
+        if (this.onCameraMoved) this.onCameraMoved();
+      });
+      target.addEventListener('wheel', e => {
+        e.preventDefault();
+        if (this.mode === 'third') {
+          this.chaseDistance = clamp(this.chaseDistance * Math.exp(e.deltaY * 0.0012), 3, 60);
+        } else if (this.mode === 'overview') {
+          this.overview.distance = clamp(this.overview.distance * Math.exp(e.deltaY * 0.0012), 18, 2500);
+        } else if (this.mode === 'free') {
+          const b = cameraBasis(this.freeCam.yaw, this.freeCam.pitch);
+          this.freeCam.pos = add(this.freeCam.pos, mul(b.forward, -e.deltaY * 0.08));
+        }
+        if (this.onCameraMoved) this.onCameraMoved();
+      }, { passive: false });
+      target.addEventListener('keydown', e => {
+        const k = e.key.toLowerCase();
+        if (this.mode === 'free' && ['w', 'a', 's', 'd', 'q', 'e', 'c', ' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright', 'shift', 'alt', 'control'].includes(k)) {
+          this.freeKeys.add(k);
+          e.preventDefault();
+        }
+      });
+      target.addEventListener('keyup', e => this.freeKeys.delete(e.key.toLowerCase()));
+      target.addEventListener('blur', () => this.freeKeys.clear());
+    }
+
+    setMode(nextMode) {
+      if (nextMode === 'free' && this.mode !== 'free' && this.lastCam) {
+        const b = cameraBasis(this.lastCam.yaw, this.lastCam.pitch);
+        // Step back slightly when detaching from 1st-person so the player's own model is immediately visible
+        this.freeCam.pos = this.lastCam.firstPerson
+          ? add(sub(this.lastCam.pos, mul(b.forward, 5.5)), [0, 0, 1.1])
+          : this.lastCam.pos.slice();
+        this.freeCam.yaw = this.lastCam.yaw;
+        this.freeCam.pitch = this.lastCam.pitch;
+      }
+      if (nextMode === 'third' && this.mode !== 'third') {
+        this.chaseYawOffset = 0;
+        this.chasePitchOffset = -0.18;
+      }
+      this.mode = nextMode;
+    }
+
+    resetCamera(demo) {
+      this.chaseYawOffset = 0;
+      this.chasePitchOffset = -0.18;
+      this.chaseDistance = 10;
+      const b = demo?.scene?.bounds || [-100, -100, 0, 100, 100, 50];
+      const span = Math.max(80, Math.hypot(b[3] - b[0], b[4] - b[1]));
+      this.overview = { yaw: 0.65, pitch: -0.62, distance: clamp(span * 0.55, 60, 750) };
+      this.freeCam.pos = [(b[0] + b[3]) * 0.5, b[1] - span * 0.35, b[5] + 35];
+      this.freeCam.yaw = 0;
+      this.freeCam.pitch = -0.3;
+    }
+
+    stepFreeCam(dtSec) {
+      if (this.mode !== 'free' || !this.freeKeys.size || dtSec <= 0) return false;
+      const dt = Math.min(dtSec, 0.1);
+      const b = cameraBasis(this.freeCam.yaw, this.freeCam.pitch);
+      let move = [0, 0, 0];
+      if (this.freeKeys.has('w') || this.freeKeys.has('arrowup')) move = add(move, b.forward);
+      if (this.freeKeys.has('s') || this.freeKeys.has('arrowdown')) move = sub(move, b.forward);
+      if (this.freeKeys.has('d') || this.freeKeys.has('arrowright')) move = add(move, b.right);
+      if (this.freeKeys.has('a') || this.freeKeys.has('arrowleft')) move = sub(move, b.right);
+      if (this.freeKeys.has('e') || this.freeKeys.has(' ')) move[2] += 1;
+      if (this.freeKeys.has('q') || this.freeKeys.has('c') || this.freeKeys.has('control')) move[2] -= 1;
+      const len = hypot3(move[0], move[1], move[2]);
+      if (len < 1e-4) return false;
+      let speed = this.freeCam.speed;
+      if (this.freeKeys.has('shift')) speed *= 3.0;
+      if (this.freeKeys.has('alt')) speed *= 0.3;
+      this.freeCam.pos = add(this.freeCam.pos, mul(move, (speed * dt) / len));
+      return true;
+    }
+
+    _clearGpuAssets() {
+      if (!this.gpu) return;
+      const gl = this.gpu.gl;
+      const freeMesh = m => {
+        if (!m?.batches) return;
+        for (const b of m.batches) {
+          gl.deleteBuffer(b.vbo); gl.deleteBuffer(b.ibo);
+          if (b.partVbo) gl.deleteBuffer(b.partVbo);
+          if (b.frameVbos) for (const fv of b.frameVbos) gl.deleteBuffer(fv);
+        }
+      };
+      freeMesh(this._terrainGpu);
+      for (const m of this._interiors.values()) freeMesh(m);
+      for (const m of this._shapes.values()) freeMesh(m);
+      for (const tex of this._textures.values()) gl.deleteTexture(tex);
+      for (const img of this._hudImages.values()) { try { img.close(); } catch {} }
+      for (const f of this._hudFonts.values()) { try { f.img.close(); } catch {} }
+      this._hudFonts.clear();
+      this._terrainGpu = null;
+      this._interiors.clear();
+      this._shapes.clear();
+      this._textures.clear();
+      this._hudImages.clear();
+      this._pendingTextures.clear();
+      this._texQueue.length = 0;
+      this._sessionKey = null;
+      this.assetStats = { active: false, terrain: false, interiors: 0, shapes: 0, textures: 0, loading: false };
+    }
+
+    _uploadBatches(batches) {
+      const gl = this.gpu.gl;
+      const use32 = !!this.gpu.uintExt;
+      const uploaded = [];
+      for (const b of batches) {
+        if (!b.vCount || !b.iCount) continue;
+        // If browser lacks OES_element_index_uint, chunk or cast to Uint16 if small
+        if (!use32 && b.vCount > 65535) continue;
+        const vbo = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+        gl.bufferData(gl.ARRAY_BUFFER, b.verts, gl.STATIC_DRAW);
+        const ibo = gl.createBuffer();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+        const idxArr = use32 ? b.indices : new Uint16Array(b.indices);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idxArr, gl.STATIC_DRAW);
+        const frameVbos = b.frames ? b.frames.map(data => {
+          const fv = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, fv);
+          gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+          return fv;
+        }) : null;
+        let partVbo = null;
+        if (b.parts) {
+          partVbo = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, partVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, b.parts, gl.STATIC_DRAW);
+        }
+        uploaded.push({
+          texName: b.texName,
+          flags: b.flags,
+          vbo, ibo, partVbo, frameVbos,
+          iCount: b.iCount,
+          idxType: use32 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT
+        });
+      }
+      return uploaded;
+    }
+
+    _enqueueAssetFetch(job) {
+      this._texQueue.push(job);
+      this._drainTexQueue();
+    }
+
+    _drainTexQueue() {
+      // Keep max 4 concurrent asset fetches so 2 Chromium HTTP/1.1 slots stay free for exports & UI APIs
+      while (this._texInFlight < 4 && this._texQueue.length) {
+        const job = this._texQueue.shift();
+        if (job.token !== this._loadToken) continue;
+        this._texInFlight++;
+        job.run().finally(() => {
+          this._texInFlight--;
+          this._drainTexQueue();
+        });
+      }
+    }
+
+    _queueTexture(texName, skin, apiKey, token, onReady, clampEdges = false) {
+      if (!texName || texName.startsWith('#rgba:') || !this._sessionKey || !this.gpu) return;
+      const normSkin = (skin && skin.toLowerCase() !== 'base') ? skin.toLowerCase() : '';
+      const cacheKey = normSkin ? `${normSkin}|${texName.toLowerCase()}` : texName.toLowerCase();
+      if (this._textures.has(cacheKey) || this._pendingTextures.has(cacheKey)) return;
+      this._pendingTextures.add(cacheKey);
+      const sessionKey = this._sessionKey;
+      this._enqueueAssetFetch({
+        token,
+        run: () => {
+          const q = new URLSearchParams({ session: sessionKey, path: texName });
+          if (normSkin) q.set('skin', normSkin);
+          return fetch('/api/assets/texture?' + q, { headers: { 'X-Studio-Key': apiKey } })
+            .then(r => r.ok ? r.blob() : null)
+            .then(blob => blob ? createImageBitmap(blob) : null)
+            .then(bmp => {
+              if (!bmp || token !== this._loadToken || !this.gpu) { try { bmp?.close(); } catch {} return; }
+              const gl = this.gpu.gl;
+              const bw = bmp.width, bh = bmp.height;
+              const tex = gl.createTexture();
+              gl.bindTexture(gl.TEXTURE_2D, tex);
+              gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
+              bmp.close();
+              if (isPow2(bw) && isPow2(bh)) {
+                const wrap = clampEdges ? gl.CLAMP_TO_EDGE : gl.REPEAT;
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+                gl.generateMipmap(gl.TEXTURE_2D);
+                if (this.gpu.anisoExt) {
+                  const maxA = gl.getParameter(this.gpu.anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT);
+                  gl.texParameterf(gl.TEXTURE_2D, this.gpu.anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, maxA));
+                }
+              } else {
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+              }
+              this._textures.set(cacheKey, tex);
+              this.assetStats.textures = this._textures.size;
+              if (onReady) onReady();
+            })
+            .catch(() => {})
+            .finally(() => this._pendingTextures.delete(cacheKey));
+        }
+      });
+    }
+
+    async loadDemoAssets(demo, apiKey, onUpdate) {
+      if (!this.gpu || !demo?.scene) return false;
+      const token = ++this._loadToken;
+      this._clearGpuAssets();
+      const sc = demo.scene;
+      this.assetStats.loading = true;
+      if (onUpdate) onUpdate();
+      try {
+        const res = await fetch('/api/assets/session', {
+          method: 'POST',
+          headers: { 'X-Studio-Key': apiKey, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            volumes: sc.volumes || [],
+            palette: sc.palette || '',
+            ted: sc.terrain?.ted || ''
+          })
+        });
+        if (!res.ok || token !== this._loadToken) return false;
+        const info = await res.json();
+        if (!info.hasAssets || !info.sessionKey || token !== this._loadToken) {
+          this.assetStats.loading = false;
+          if (onUpdate) onUpdate();
+          return false;
+        }
+        this._sessionKey = info.sessionKey;
+        this._effectManifest = info.effects || {};
+        this.assetStats.active = true;
+        // Load real stock Tribes 1 HUD sprites (Interface.vol / Entities.vol) first via bounded queue
+        if (info.hudSprites) {
+          const sk = this._sessionKey;
+          for (const [hKey, bmpName] of Object.entries(info.hudSprites)) {
+            this._enqueueAssetFetch({
+              token,
+              run: () => {
+                const q = new URLSearchParams({ session: sk, path: bmpName });
+                return fetch('/api/assets/texture?' + q, { headers: { 'X-Studio-Key': apiKey } })
+                  .then(r => r.ok ? r.blob() : null)
+                  .then(blob => blob ? createImageBitmap(blob) : null)
+                  .then(bmp => bmp && hKey.startsWith('flag') ? keyBlack(bmp) : bmp)
+                  .then(bmp => {
+                    if (!bmp || token !== this._loadToken) { try { bmp?.close(); } catch {} return; }
+                    this._hudImages.set(hKey, bmp);
+                    if (onUpdate) onUpdate();
+                  })
+                  .catch(() => {});
+              }
+            });
+          }
+        }
+        this._guiPalette = info.guiPalette || {};
+        // Stock HUD PFT fonts: glyph metrics from the server, glyph page as "<font>.000.png"
+        for (const [fName, meta] of Object.entries(info.hudFonts || {})) {
+          const sk = this._sessionKey;
+          this._enqueueAssetFetch({
+            token,
+            run: () => {
+              const q = new URLSearchParams({ session: sk, path: fName + '.000.png' });
+              return fetch('/api/assets/texture?' + q, { headers: { 'X-Studio-Key': apiKey } })
+                .then(r => r.ok ? r.blob() : null)
+                .then(blob => blob ? createImageBitmap(blob) : null)
+                .then(img => {
+                  if (!img || token !== this._loadToken) { try { img?.close(); } catch {} return; }
+                  this._hudFonts.set(fName.toLowerCase(), { ...meta, img });
+                  if (onUpdate) onUpdate();
+                })
+                .catch(() => {});
+            }
+          });
+        }
+
+        // 1. Load terrain + its textures FIRST so the ground is crisp immediately
+        if (sc.terrain?.ted) {
+          try {
+            const q = new URLSearchParams({
+              session: this._sessionKey,
+              ted: sc.terrain.ted,
+              ox: String(sc.terrain.originX ?? 0),
+              oy: String(sc.terrain.originY ?? 0)
+            });
+            const r = await fetch('/api/assets/terrain?' + q, { headers: { 'X-Studio-Key': apiKey } });
+            if (r.ok && token === this._loadToken) {
+              const parsed = parseTerrainBinary(await r.arrayBuffer());
+              if (token === this._loadToken) {
+                const uploaded = this._uploadBatches(parsed.batches);
+                this._terrainGpu = { cells: parsed.cells, batches: uploaded };
+                this.assetStats.terrain = true;
+                // Each terrain square maps one whole tile: REPEAT would filter the opposite edge into every border (grid seams).
+                for (const b of uploaded) this._queueTexture(b.texName, '', apiKey, token, onUpdate, true);
+                if (onUpdate) onUpdate();
+              }
+            }
+          } catch {}
+        }
+
+        const tasks = [];
+
+        // 2. Unique .dis interiors
+        const interiorPaths = new Set();
+        const shapePaths = new Set();
+        const playerSkins = new Set();
+        for (const s of sc.statics || []) {
+          if (!s.shape) continue;
+          if (s.kind === 'Interior') interiorPaths.add(s.shape);
+          else shapePaths.add(s.shape);
+        }
+        for (const a of sc.actors || []) {
+          if (a.shape) shapePaths.add(a.shape);
+          if (a.kind === 'Player' && a.skin && a.skin !== 'base') playerSkins.add(a.skin);
+        }
+        for (const ws of sc.weaponShapes || []) if (ws) shapePaths.add(ws);
+        for (const ps of sc.packShapes || []) if (ps) shapePaths.add(ps);
+        for (const es of sc.effectShapes || []) if (es) shapePaths.add(es);
+
+        for (const dis of interiorPaths) {
+          tasks.push((async () => {
+            const q = new URLSearchParams({ session: this._sessionKey, path: dis });
+            const r = await fetch('/api/assets/interior?' + q, { headers: { 'X-Studio-Key': apiKey } });
+            if (!r.ok || token !== this._loadToken) { this._interiors.set(dis.toLowerCase(), null); return; }
+            const { batches } = parseBatches(await r.arrayBuffer());
+            if (token !== this._loadToken) return;
+            const uploaded = this._uploadBatches(batches);
+            this._interiors.set(dis.toLowerCase(), { batches: uploaded });
+            this.assetStats.interiors = [...this._interiors.values()].filter(Boolean).length;
+            for (const b of uploaded) this._queueTexture(b.texName, '', apiKey, token, onUpdate);
+            if (onUpdate) onUpdate();
+          })().catch(() => this._interiors.set(dis.toLowerCase(), null)));
+        }
+
+        for (const dts of shapePaths) {
+          tasks.push((async () => {
+            const q = new URLSearchParams({ session: this._sessionKey, path: dts });
+            const r = await fetch('/api/assets/shape?' + q, { headers: { 'X-Studio-Key': apiKey } });
+            if (!r.ok || token !== this._loadToken) { this._shapes.set(dts.toLowerCase(), null); return; }
+            const buf = await r.arrayBuffer();
+            const { batches, nextOffset } = parseBatches(buf);
+            const anim = parseShapeAnim(buf, nextOffset, batches);
+            const morph = anim ? null : parseShapeMorph(buf, nextOffset, batches);
+            if (token !== this._loadToken) return;
+            const uploaded = this._uploadBatches(batches);
+            uploaded.anim = anim; // rigid DTS parts + sequences (null for static shapes)
+            uploaded.morph = morph; // cel-animated mesh frames (jet flames)
+            this._shapes.set(dts.toLowerCase(), { batches: uploaded, anim, morph });
+            this.assetStats.shapes = [...this._shapes.values()].filter(Boolean).length;
+            for (const b of uploaded) {
+              this._queueTexture(b.texName, '', apiKey, token, onUpdate);
+              if (/^base\./i.test(b.texName)) {
+                for (const sk of playerSkins) this._queueTexture(b.texName, sk, apiKey, token, onUpdate);
+              }
+            }
+            if (onUpdate) onUpdate();
+          })().catch(() => this._shapes.set(dts.toLowerCase(), null)));
+        }
+
+        await Promise.all(tasks);
+        // Queue Tribes animated explosion, shockwave, smoke, laser, lightning, and flame textures after core geometry
+        for (const list of Object.values(this._effectManifest)) {
+          for (const texName of list || []) this._queueTexture(texName, '', apiKey, token, onUpdate);
+        }
+        const deadline = performance.now() + 8000;
+        while (this._pendingTextures.size > 0 && token === this._loadToken && performance.now() < deadline) {
+          await new Promise(r => setTimeout(r, 40));
+        }
+        if (token === this._loadToken) {
+          this.assetStats.loading = false;
+          if (onUpdate) onUpdate();
+        }
+        return true;
+      } catch {
+        if (token === this._loadToken) {
+          this.assetStats.loading = false;
+          if (onUpdate) onUpdate();
+        }
+        return false;
+      }
+    }
+
+    _ensureFallbackBuffers(demo) {
+      if (this._fallbackDemo === demo) return;
+      this._fallbackDemo = demo;
+      const b = demo?.scene?.bounds || [-150, -150, 0, 150, 150, 50];
+      const groundZ = b[2] - 0.5;
+      this._groundZ = groundZ;
+      if (!this.gpu) return;
+      const cx = (b[0] + b[3]) * 0.5, cy = (b[1] + b[4]) * 0.5;
+      const half = Math.max(250, Math.max(b[3] - b[0], b[4] - b[1]) * 0.65 + 160);
+      const tris = [];
+      const lines = [];
+      const gCol = [0.09, 0.14, 0.15];
+      pushTri(tris, [cx - half, cy - half, groundZ], [cx + half, cy - half, groundZ], [cx + half, cy + half, groundZ], gCol);
+      pushTri(tris, [cx - half, cy - half, groundZ], [cx + half, cy + half, groundZ], [cx - half, cy + half, groundZ], gCol);
+      const step = half > 900 ? 80 : 40;
+      const x0 = Math.floor((cx - half) / step) * step, x1 = Math.ceil((cx + half) / step) * step;
+      const y0 = Math.floor((cy - half) / step) * step, y1 = Math.ceil((cy + half) / step) * step;
+      for (let x = x0; x <= x1; x += step) pushLine(lines, [x, y0, groundZ + 0.05], [x, y1, groundZ + 0.05], [0.16, 0.25, 0.25]);
+      for (let y = y0; y <= y1; y += step) pushLine(lines, [x0, y, groundZ + 0.05], [x1, y, groundZ + 0.05], [0.16, 0.25, 0.25]);
+      const gl = this.gpu.gl;
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.gpu.fallbackTriBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(tris), gl.STATIC_DRAW);
+      this.gpu.fallbackTriCount = tris.length / 6;
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.gpu.fallbackLineBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(lines), gl.STATIC_DRAW);
+      this.gpu.fallbackLineCount = lines.length / 6;
+    }
+
+    _resolveCamera(demo, ms, players, vehicles, ctrl) {
+      let focus = null;
+      let focusVeh = null;
+      if (this.focusClient >= 0) {
+        focus = players.find(p => p.clientId === this.focusClient && !p.dead) || players.find(p => p.clientId === this.focusClient) || null;
+      }
+      if (!focus && ctrl) {
+        if (ctrl.kind === 0) focus = players.find(p => p.ghost === ctrl.ghost) || null;
+        else if (ctrl.kind === 2) {
+          focusVeh = vehicles.find(v => v.ghost === ctrl.ghost) || {
+            ghost: ctrl.ghost, name: 'Scout', x: ctrl.x, y: ctrl.y, z: ctrl.z,
+            yaw: ctrl.yaw, pitch: ctrl.pitch, rotX: ctrl.pitch, rotY: ctrl.orbitDist, rotZ: ctrl.yaw,
+            speed: 0, jetting: false, dead: false
+          };
+        }
+        else if (ctrl.targetGhost >= 0) focus = players.find(p => p.ghost === ctrl.targetGhost) || null;
+      }
+      if (!focus && !focusVeh && players.length) focus = players.find(p => !p.dead) || players[0];
+
+      const mode = this.mode;
+      let cam = null;
+      if (mode === 'free') {
+        cam = { pos: this.freeCam.pos.slice(), yaw: this.freeCam.yaw, pitch: this.freeCam.pitch, hideGhost: -1, vehicleGhost: -1, firstPerson: false, label: 'Free Cam', focus: null };
+      } else if (mode === 'recorded' && ctrl) {
+        if (ctrl.kind === 0) {
+          const self = players.find(p => p.ghost === ctrl.ghost);
+          cam = {
+            pos: (self && !self.dead) ? this._eyeWorld(ctrl.x, ctrl.y, ctrl.z, ctrl.yaw, ctrl.pitch, self.shape, self.crouching, 1.75) : [ctrl.x, ctrl.y, ctrl.z + 1.75],
+            yaw: ctrl.yaw, pitch: ctrl.pitch,
+            hideGhost: ctrl.ghost, vehicleGhost: -1, firstPerson: true,
+            label: 'Recorded (1st Person)' + (focus ? ' · ' + focus.name : ''),
+            focus
+          };        } else if (ctrl.kind === 2) {
+          const b = cameraBasis(ctrl.yaw, ctrl.pitch);
+          const pos = add(add([ctrl.x, ctrl.y, ctrl.z + 1.95], mul(b.forward, 1.35)), mul(b.up, 0.25));
+          cam = {
+            pos, yaw: ctrl.yaw, pitch: ctrl.pitch,
+            hideGhost: -1, vehicleGhost: ctrl.ghost, firstPerson: true,
+            label: 'Recorded Pilot · ' + (focusVeh?.name || 'Vehicle'),
+            focus: focusVeh
+          };
+        } else {
+          const obsMode = ctrl.kind - 10;
+          const target = players.find(p => p.ghost === ctrl.targetGhost);
+          if (obsMode === 3 && target) {
+            const d = ctrl.orbitDist;
+            const fp = d < 0;
+            const yaw = fp ? target.yaw : ctrl.yaw;
+            const pitch = fp ? target.pitch : ctrl.pitch;
+            const b = cameraBasis(yaw, pitch);
+            const eye = this._eyeWorld(target.x, target.y, target.z, target.yaw, target.pitch, target.shape, target.crouching, target.crouching ? 1.2 : 1.75);
+            const pos = fp ? eye : sub(eye, mul(b.forward, Math.max(2, d)));
+            cam = { pos, yaw, pitch, hideGhost: fp ? target.ghost : -1, vehicleGhost: -1, firstPerson: fp, label: 'Recorded Observer · ' + target.name, focus: target };
+          } else {
+            const b = cameraBasis(ctrl.yaw, ctrl.pitch);
+            const pos = obsMode === 4 ? sub([ctrl.x, ctrl.y, ctrl.z], mul(b.forward, ctrl.orbitDist || 0)) : [ctrl.x, ctrl.y, ctrl.z];
+            cam = { pos, yaw: ctrl.yaw, pitch: ctrl.pitch, hideGhost: -1, vehicleGhost: -1, firstPerson: false, label: 'Recorded Observer', focus: null };
+          }
+        }
+      } else if (mode === 'third' && (focusVeh || focus)) {
+        const tgt = focusVeh || focus;
+        const yaw = tgt.yaw + this.chaseYawOffset;
+        const pitch = clamp(tgt.pitch * 0.45 + this.chasePitchOffset, -1.45, 1.0);
+        const b = cameraBasis(yaw, pitch);
+        const dist = focusVeh ? Math.max(8, this.chaseDistance * 1.35) : this.chaseDistance;
+        const anchor = [tgt.x, tgt.y, tgt.z + (focusVeh ? 2.1 : tgt.dead ? 0.9 : 2.0)];
+        const pos = sub(anchor, mul(b.forward, dist));
+        cam = { pos, yaw, pitch, hideGhost: -1, vehicleGhost: focusVeh ? focusVeh.ghost : -1, firstPerson: false, label: '3rd Person · ' + tgt.name, focus: tgt };
+      } else if (mode === 'first' && (focusVeh || focus)) {
+        const tgt = focusVeh || focus;
+        if (focusVeh) {
+          const b = cameraBasis(tgt.yaw, tgt.pitch);
+          const pos = add(add([tgt.x, tgt.y, tgt.z + 1.95], mul(b.forward, 1.35)), mul(b.up, 0.25));
+          cam = { pos, yaw: tgt.yaw, pitch: tgt.pitch, hideGhost: -1, vehicleGhost: focusVeh.ghost, firstPerson: true, label: '1st Person · ' + tgt.name, focus: tgt };
+        } else {
+          const eyeH = tgt.dead ? 0.45 : tgt.crouching ? 1.2 : 1.75;
+          const eyePos = tgt.dead ? [tgt.x, tgt.y, tgt.z + eyeH] : this._eyeWorld(tgt.x, tgt.y, tgt.z, tgt.yaw, tgt.pitch, tgt.shape, tgt.crouching, eyeH);
+          cam = { pos: eyePos, yaw: tgt.yaw, pitch: tgt.pitch, hideGhost: tgt.ghost, vehicleGhost: -1, firstPerson: true, label: '1st Person · ' + tgt.name, focus: tgt };
+        }
+      }
+
+      if (!cam) {
+        const tgt = focusVeh || focus;
+        let center;
+        if (tgt) center = [tgt.x, tgt.y, tgt.z + 2];
+        else if (players.length) {
+          center = [0, 0, 0];
+          for (const p of players) { center[0] += p.x; center[1] += p.y; center[2] += p.z; }
+          center = mul(center, 1 / players.length);
+        } else {
+          const b = demo?.scene?.bounds || [-100, -100, 0, 100, 100, 50];
+          center = [(b[0] + b[3]) * 0.5, (b[1] + b[4]) * 0.5, (b[2] + b[5]) * 0.5];
+        }
+        const b = cameraBasis(this.overview.yaw, this.overview.pitch);
+        const pos = sub(center, mul(b.forward, this.overview.distance));
+        cam = {
+          pos, yaw: this.overview.yaw, pitch: this.overview.pitch,
+          hideGhost: -1, vehicleGhost: -1, firstPerson: false,
+          label: (mode === 'overview' ? 'Overview' : 'Overview (no target)') + (tgt ? ' · ' + tgt.name : ''),
+          focus: tgt
+        };
+      }
+      this.lastCam = cam;
+      return cam;
+    }
+
+    _resolveTexture(texName, normSkin) {
+      if (!texName) return this.gpu.whiteTex;
+      if (texName.startsWith('#rgba:')) {
+        let tex = this._textures.get(texName);
+        if (!tex) {
+          const parts = texName.slice(6).split(',').map(Number);
+          const rgba = new Uint8Array([parts[0] || 128, parts[1] || 128, parts[2] || 128, parts[3] ?? 255]);
+          const gl = this.gpu.gl;
+          tex = gl.createTexture();
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+          this._textures.set(texName, tex);
+        }
+        return tex;
+      }
+      const key = texName.toLowerCase();
+      return (normSkin && this._textures.get(`${normSkin}|${key}`)) || this._textures.get(key) || this.gpu.whiteTex;
+    }
+
+    _bindAndDrawBatch(b, normSkin, frame = -1) {
+      const { gl, texAttr, texU } = this.gpu;
+      gl.bindTexture(gl.TEXTURE_2D, this._resolveTexture(b.texName, normSkin));
+      gl.uniform1f(texU.uAlphaCutout, (b.flags & 1) ? 0.45 : 0.0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, (frame >= 0 && b.frameVbos) ? b.frameVbos[frame] : b.vbo);
+      gl.enableVertexAttribArray(texAttr.pos);
+      gl.vertexAttribPointer(texAttr.pos, 3, gl.FLOAT, false, 36, 0);
+      gl.enableVertexAttribArray(texAttr.normal);
+      gl.vertexAttribPointer(texAttr.normal, 3, gl.FLOAT, false, 36, 12);
+      gl.enableVertexAttribArray(texAttr.uv);
+      gl.vertexAttribPointer(texAttr.uv, 2, gl.FLOAT, false, 36, 24);
+      gl.enableVertexAttribArray(texAttr.shade);
+      gl.vertexAttribPointer(texAttr.shade, 1, gl.FLOAT, false, 36, 32);
+      if (b.partVbo) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, b.partVbo);
+        gl.enableVertexAttribArray(texAttr.part);
+        gl.vertexAttribPointer(texAttr.part, 1, gl.FLOAT, false, 4, 0);
+      } else {
+        gl.disableVertexAttribArray(texAttr.part);
+        gl.vertexAttrib1f(texAttr.part, 0);
+      }
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, b.ibo);
+      gl.drawElements(gl.TRIANGLES, b.iCount, b.idxType, 0);
+    }
+
+    _setPose(pose, parts) {
+      const { gl, texU } = this.gpu;
+      gl.uniform1f(texU.uSkinned, pose ? 1 : 0);
+      if (pose) gl.uniform4fv(texU.uParts, pose.subarray(0, parts * 12));
+    }
+
+    // pose: per-part matrices from samplePose() (rigid DTS meshes default to their rest "root" pose),
+    // or a frame index from morphFrame() for cel-animated meshes.
+    _drawTexturedMesh(batches, pos, rotMat3, skin = '', tint = [1, 1, 1], pose = null) {
+      const { gl, texU } = this.gpu;
+      const normSkin = (skin && skin.toLowerCase() !== 'base') ? skin.toLowerCase() : '';
+      const frame = typeof pose === 'number' ? pose : -1;
+      if (frame >= 0) pose = null;
+      if (!pose && batches.anim) pose = batches.anim.rest;
+      let boundUniforms = false;
+      let deferredPose = null;
+      for (const b of batches) {
+        if (b.flags & 6) {
+          if (pose && !deferredPose) deferredPose = pose.slice();
+          this._translucentDraws.push({ b, pos, rotMat3, normSkin, tint, pose: deferredPose, parts: batches.anim ? batches.anim.parts : 0, frame });
+          continue;
+        }
+        if (!boundUniforms) {
+          gl.uniform3fv(texU.uModelPos, pos);
+          gl.uniformMatrix3fv(texU.uModelRot, false, rotMat3);
+          gl.uniform3fv(texU.uTint, tint);
+          this._setPose(pose, batches.anim ? batches.anim.parts : 0);
+          boundUniforms = true;
+        }
+        this._bindAndDrawBatch(b, normSkin, frame);
+      }
+    }
+
+    _effectTex(seqKey, frac = 0) {
+      const list = this._effectManifest?.[seqKey];
+      if (list && list.length) {
+        const idx = clamp(Math.floor(clamp(frac, 0, 0.9999) * list.length), 0, list.length - 1);
+        const tex = this._textures.get(list[idx].toLowerCase());
+        if (tex) return tex;
+      }
+      return this.gpu.radialTex;
+    }
+
+    _pushFxQuad(additive, tex, p0, p1, p2, p3, rgba) {
+      const map = additive ? this._fxAdditive : this._fxAlpha;
+      let arr = map.get(tex);
+      if (!arr) { arr = []; map.set(tex, arr); }
+      const [r, g, b, a] = rgba;
+      arr.push(
+        p0[0], p0[1], p0[2], 0, 1, r, g, b, a,
+        p1[0], p1[1], p1[2], 1, 1, r, g, b, a,
+        p2[0], p2[1], p2[2], 1, 0, r, g, b, a,
+        p0[0], p0[1], p0[2], 0, 1, r, g, b, a,
+        p2[0], p2[1], p2[2], 1, 0, r, g, b, a,
+        p3[0], p3[1], p3[2], 0, 0, r, g, b, a
+      );
+    }
+
+    _pushBillboard(additive, tex, center, radius, basis, rgba, rotRad = 0) {
+      const cr = Math.cos(rotRad), sr = Math.sin(rotRad);
+      const rx = (basis.right[0] * cr - basis.up[0] * sr) * radius;
+      const ry = (basis.right[1] * cr - basis.up[1] * sr) * radius;
+      const rz = (basis.right[2] * cr - basis.up[2] * sr) * radius;
+      const ux = (basis.right[0] * sr + basis.up[0] * cr) * radius;
+      const uy = (basis.right[1] * sr + basis.up[1] * cr) * radius;
+      const uz = (basis.right[2] * sr + basis.up[2] * cr) * radius;
+      const [cx, cy, cz] = center;
+      this._pushFxQuad(additive, tex,
+        [cx - rx - ux, cy - ry - uy, cz - rz - uz],
+        [cx + rx - ux, cy + ry - uy, cz + rz - uz],
+        [cx + rx + ux, cy + ry + uy, cz + rz + uz],
+        [cx - rx + ux, cy - ry + uy, cz - rz + uz],
+        rgba);
+    }
+
+    _pushHorizontalQuad(additive, tex, center, radius, rgba, rotRad = 0) {
+      const c = Math.cos(rotRad) * radius, s = Math.sin(rotRad) * radius;
+      const [cx, cy, cz] = center;
+      this._pushFxQuad(additive, tex,
+        [cx - c + s, cy - s - c, cz],
+        [cx + c + s, cy + s - c, cz],
+        [cx + c - s, cy + s + c, cz],
+        [cx - c - s, cy - s + c, cz],
+        rgba);
+    }
+
+    _pushBeam(additive, tex, pA, pB, halfWidth, camPos, rgba) {
+      const dx = pB[0] - pA[0], dy = pB[1] - pA[1], dz = pB[2] - pA[2];
+      const mid = [(pA[0] + pB[0]) * 0.5, (pA[1] + pB[1]) * 0.5, (pA[2] + pB[2]) * 0.5];
+      const toCam = sub(camPos, mid);
+      const side = cross([dx, dy, dz], toCam);
+      const slen = hypot3(side[0], side[1], side[2]);
+      if (slen < 1e-4) return;
+      const s = mul(side, halfWidth / slen);
+      this._pushFxQuad(additive, tex,
+        sub(pA, s), add(pA, s), add(pB, s), sub(pB, s), rgba);
+    }
+
+    _flushFx(cam, basis, sx, sy, fogStart, fogEnd, clip = [0.2, 6000]) {
+      if (!this._fxAlpha.size && !this._fxAdditive.size) return;
+      const { gl, fxProg, fxAttr, fxU, fxBuf } = this.gpu;
+      gl.useProgram(fxProg);
+      gl.uniform2f(fxU.uClip, clip[0], clip[1]);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.uniform1i(fxU.uTex, 0);
+      gl.uniform3fv(fxU.uEye, cam.pos);
+      gl.uniform3fv(fxU.uRight, basis.right);
+      gl.uniform3fv(fxU.uUp, basis.up);
+      gl.uniform3fv(fxU.uForward, basis.forward);
+      gl.uniform2f(fxU.uScale, sx, sy);
+      gl.uniform1f(fxU.uFogStart, fogStart);
+      gl.uniform1f(fxU.uFogEnd, fogEnd);
+      gl.enable(gl.BLEND);
+      gl.depthMask(false);
+      gl.bindBuffer(gl.ARRAY_BUFFER, fxBuf);
+      gl.enableVertexAttribArray(fxAttr.pos);
+      gl.enableVertexAttribArray(fxAttr.uv);
+      gl.enableVertexAttribArray(fxAttr.color);
+      const stride = 9 * 4;
+      const drawMap = (map, additive) => {
+        if (!map.size) return;
+        gl.uniform1f(fxU.uAdditive, additive ? 1.0 : 0.0);
+        if (additive) gl.blendFunc(gl.ONE, gl.ONE);
+        else gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        for (const [tex, data] of map) {
+          if (!data.length) continue;
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.DYNAMIC_DRAW);
+          gl.vertexAttribPointer(fxAttr.pos, 3, gl.FLOAT, false, stride, 0);
+          gl.vertexAttribPointer(fxAttr.uv, 2, gl.FLOAT, false, stride, 12);
+          gl.vertexAttribPointer(fxAttr.color, 4, gl.FLOAT, false, stride, 20);
+          gl.drawArrays(gl.TRIANGLES, 0, data.length / 9);
+        }
+        map.clear();
+      };
+      drawMap(this._fxAlpha, false);
+      drawMap(this._fxAdditive, true);
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+    }
+
+    _drawFirstPersonWeapon(cam, basis, sx, sy, sunDir, sunCol, ambCol, hazeCol, fogStart, fogEnd, hud, scene, timeSec) {
+      if (!cam.firstPerson || cam.vehicleGhost >= 0) return;
+      const focus = cam.focus;
+      if (focus && (focus.dead || focus.mounted)) return;
+      const wShapes = scene.weaponShapes || [];
+      const wId = (hud && hud.weaponId >= 0) ? hud.weaponId : (focus && focus.weaponId >= 0 ? focus.weaponId : -1);
+      if (wId < 0 || wId >= wShapes.length) return;
+      const wk = wShapes[wId].toLowerCase();
+      const wm = this._shapes.get(wk) || this._shapes.get(wk + '.dts');
+      if (!wm) return;
+
+      const { gl, texProg, texU } = this.gpu;
+      const speed = focus ? focus.speed : 0;
+      const bobAmt = clamp(speed / 22, 0, 1) * (focus && focus.contact ? 1.0 : 0.35);
+      const bobX = Math.sin(timeSec * 6.5) * 0.012 * bobAmt;
+      const bobY = Math.abs(Math.cos(timeSec * 6.5)) * 0.014 * bobAmt;
+      const fireAge = Math.min(hud ? hud.fireAgeSec : 99, focus ? focus.fireAgeSec : 99);
+      const recoil = fireAge < 0.22 ? Math.sin((1 - fireAge / 0.22) * Math.PI * 0.5) : 0;
+
+      // Render viewmodel in camera-local coordinates with cleared depth so it never clips walls
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+      gl.useProgram(texProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.uniform1i(texU.uTex, 0);
+      gl.uniform3fv(texU.uEye, [0, 0, 0]);
+      gl.uniform3fv(texU.uRight, [1, 0, 0]);
+      gl.uniform3fv(texU.uUp, [0, 0, 1]);
+      gl.uniform3fv(texU.uForward, [0, 1, 0]);
+      gl.uniform2f(texU.uScale, sx, sy);
+      // Dedicated viewmodel projection: the weapon sits 0.1–1 m from the eye, so the world's 0.25 m
+      // near plane would slice it open. A tight near/far also keeps its depth precise.
+      gl.uniform2f(texU.uClip, 0.02, 40);
+      // Transform sun into camera-local space so weapon lighting matches the world
+      const localSun = [dot(sunDir, basis.right), dot(sunDir, basis.forward), dot(sunDir, basis.up)];
+      gl.uniform3fv(texU.uSunDir, localSun);
+      gl.uniform3fv(texU.uSunCol, sunCol);
+      gl.uniform3fv(texU.uAmbCol, [Math.max(0.55, ambCol[0]), Math.max(0.57, ambCol[1]), Math.max(0.60, ambCol[2])]);
+      gl.uniform3fv(texU.uFogColor, hazeCol);
+      gl.uniform1f(texU.uFogStart, 50);
+      gl.uniform1f(texU.uFogEnd, 200);
+
+      // Stock Tribes first person: the eye node (looks thread at the view pitch) sits on the camera and the
+      // weapon image hangs on the hand node of that pose with a pitch-only mount rotation, so in camera space
+      // (x right, y forward, z up) the image is unrotated at Euler(-pitch) * (hand - eye).
+      const nodes = this._firstPersonNodes(this._armorMesh(focus && focus.shape)?.anim, cam.pitch, focus && focus.crouching);
+      const mountOff = (nodes && nodes.hand)
+        ? mat3Apply(tribesEulerMat3(-cam.pitch, 0, 0), sub(nodes.hand, nodes.eye)) : [0.30, 0.44, -0.37];
+      const [lPos, lRot] = imageLocal((scene.weaponMounts || [])[wId], [mountOff[0] + bobX, mountOff[1], mountOff[2] - bobY], IDENTITY_MAT3);
+      const [pos, rot] = this._imageXf(wm.anim, lPos, lRot);
+      const switchAge = hud ? hud.switchAgeSec : 99;
+      const wImage = (scene.weaponMounts || [])[wId];
+      const wPose = weaponPose(wm.anim, fireAge, switchAge, timeSec, wImage ? wImage[7] | 0 : 0, hud ? hud.ammo : -1);
+      this._drawTexturedMesh(wm.batches, pos, rot, '', [1, 1, 1], wPose);
+      this._flushTranslucent();
+
+      // Brief additive muzzle flash at weapon tip on shot
+      if (fireAge < 0.085) {
+        const mfAlpha = (1 - fireAge / 0.085) * 0.9;
+        const mz = nodeMatrix(wm.anim, wPose, 'dummy muzzle');
+        const tip = mz ? add(pos, mat3Apply(rot, [mz[3], mz[7], mz[11]])) : [pos[0] - 0.01, pos[1] + 0.48, pos[2] + 0.18];
+        const mfTex = this._effectTex(wk.includes('disc') ? 'discGlow' : 'flashExp', fireAge / 0.085);
+        const mfCol = wk.includes('disc') ? [0.45, 0.92, 1.0, mfAlpha] : [1.0, 0.85, 0.45, mfAlpha];
+        const camLocalBasis = { right: [1, 0, 0], forward: [0, 1, 0], up: [0, 0, 1] };
+        this._pushBillboard(true, mfTex, tip, 0.18 + recoil * 0.12, camLocalBasis, mfCol, timeSec * 17);
+        this._flushFx({ pos: [0, 0, 0] }, camLocalBasis, sx, sy, 50, 200, [0.02, 40]);
+      }
+    }
+
+    // Mounted images put their node-0 default transform in front of the mount transform.
+    _imageXf(anim, pos, rot) {
+      const rd = nodeMatrix(anim, null, 'root delta');
+      if (!rd) return [pos, rot];
+      return [add(pos, mat3Apply(rot, [rd[3], rd[7], rd[11]])), mat3Mul(rot, rowsToMat3(rd))];
+    }
+
+    // Mount a node's full transform (mount point 2 = "dummy midback"), then the image's mountOffset in that frame.
+    _mountNode(armorAnim, pose, p, bodyRot, offset, fallback, key = 'dummy midback') {
+      const n = nodeMatrix(armorAnim, pose, key);
+      if (!n) return [add([p.x, p.y, p.z], fallback), tribesEulerMat3(0, 0, p.yaw)];
+      const local = add([n[3], n[7], n[11]], [
+        n[0] * offset[0] + n[1] * offset[1] + n[2] * offset[2],
+        n[4] * offset[0] + n[5] * offset[1] + n[6] * offset[2],
+        n[8] * offset[0] + n[9] * offset[1] + n[10] * offset[2]]);
+      return [add([p.x, p.y, p.z], mat3Apply(bodyRot, local)), mat3Mul(bodyRot, rowsToMat3(n))];
+    }
+
+    // First person eye and hand (object space) with the "looks" thread at the view pitch, as stock Tribes poses them.
+    _firstPersonNodes(armorAnim, pitch, crouching) {
+      if (!armorAnim) return null;
+      const lookSeq = (crouching && armorAnim.sequences.has('crouch looks')) ? 'crouch looks' : 'looks';
+      const seq = armorAnim.sequences.get(lookSeq);
+      const pose = seq ? samplePose(armorAnim, lookSeq, clamp(0.5 - pitch * 0.6511 * 0.5, 0, 1) * seq.duration) : armorAnim.rest;
+      const eye = nodeMatrix(armorAnim, pose, 'dummy eye');
+      const hand = nodeMatrix(armorAnim, pose, 'dummy hand');
+      return eye ? { eye: [eye[3], eye[7], eye[11]], hand: hand ? [hand[3], hand[7], hand[11]] : null } : null;
+    }
+
+    // World eye position of an armor (Player_getEyeTransform): the yaw-turned "dummy eye" node, else a fixed height.
+    _eyeWorld(x, y, z, yaw, pitch, shape, crouching, fallbackH) {
+      const nodes = this._firstPersonNodes(this._armorMesh(shape)?.anim, pitch, crouching);
+      if (!nodes) return [x, y, z + fallbackH];
+      return add([x, y, z], mat3Apply(tribesEulerMat3(0, 0, yaw), nodes.eye));
+    }
+
+    _armorMesh(shape) {
+      const k = (shape || 'larmor.dts').toLowerCase();
+      return this._shapes.get(k) || this._shapes.get(k + '.dts') || this._shapes.get('larmor') || this._shapes.get('larmor.dts');
+    }
+
+    _weaponHudKey(shapeName) {
+      const s = (shapeName || '').toLowerCase();
+      if (s.includes('disc')) return 'w_disc';
+      if (s.includes('chain')) return 'w_chain';
+      if (s.includes('grenade')) return 'w_grenade';
+      if (s.includes('mortar')) return 'w_mortar';
+      if (s.includes('plasma')) return 'w_plasma';
+      if (s.includes('blaster') || s.includes('energy')) return 'w_blaster';
+      if (s.includes('sniper') || s.includes('laser')) return 'w_sniper';
+      if (s.includes('elf') || s.includes('lightning')) return 'w_elf';
+      if (s.includes('paint') || s.includes('target')) return 'w_laser';
+      if (s.includes('repair')) return 'w_repair';
+      return 'w_disc';
+    }
+
+    _packHudKey(packName) {
+      const s = (packName || '').toLowerCase();
+      if (s.includes('energy')) return 'p_energy';
+      if (s.includes('ammo')) return 'p_ammo';
+      if (s.includes('shield')) return 'p_shield';
+      if (s.includes('repair')) return 'p_repair';
+      if (s.includes('jam')) return 'p_jammer';
+      return 'p_pack';
+    }
+
+    // Integer scale of the 640x480 stock HUD layout, so its bitmaps and PFT glyphs stay pixel-exact.
+    _hudScale(cssH) { return Math.max(1, Math.round(cssH / 480)); }
+
+    // Stock PFT text: glyph width + font spacing per character; a glyph's top sits at baseline + glyph baseline - height + 2.
+    // Stock PFON metrics: lower-caps fonts draw a-z as A-Z; fixed-width fonts advance the cell width; a missing
+    // character advances max(cell width, 5).
+    _pftGlyph(f, ch) {
+      let c = ch.charCodeAt(0);
+      if ((f.flags & 0x400) && c >= 97 && c <= 122) c -= 32;
+      return f.glyphs[c] || null;
+    }
+
+    _pftAdvance(f, g) {
+      if (f.flags & 2) return f.cellWidth;
+      return g ? g[2] : Math.max(f.cellWidth || 0, 5);
+    }
+
+    _pftMeasure(fontName, text) {
+      const f = this._hudFonts.get(fontName);
+      if (!f) return text.length * 6;
+      let w = 0;
+      for (let i = 0; i < text.length; i++) w += this._pftAdvance(f, this._pftGlyph(f, text[i])) + (i + 1 < text.length ? f.spacing : 0);
+      return w;
+    }
+
+    _pftText(ctx, fontName, text, x, rowTop, fallbackCss) {
+      const f = this._hudFonts.get(fontName);
+      if (!f) {
+        ctx.font = 'bold 10px Tahoma, "Segoe UI", sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.85)';
+        ctx.fillText(text, x + 1, rowTop + 2);
+        ctx.fillStyle = fallbackCss || '#00ff00';
+        ctx.fillText(text, x, rowTop + 1);
+        ctx.textBaseline = 'alphabetic';
+        return;
+      }
+      let cx = x;
+      // GfxText.Draw: glyph top = y + baseline + glyph baseline - height + 1
+      for (let i = 0; i < text.length; i++) {
+        const g = this._pftGlyph(f, text[i]);
+        if (g && g[2] && g[3]) ctx.drawImage(f.img, g[0], g[1], g[2], g[3], cx, rowTop + f.baseline + g[4] - g[3] + 1, g[2], g[3]);
+        cx += this._pftAdvance(f, g) + f.spacing;
+      }
+    }
+
+    // Word wrap at spaces to a pixel width with the font's metrics (FearGuiChatDisplay).
+    // Stock chat wrap (GuiTextWrap.Wrap): words joined by single spaces until the next would pass the width.
+    _pftWrap(fontName, text, width) {
+      const out = [];
+      for (const para of text.replace(/\r/g, '').split('\n')) {
+        let cur = '';
+        for (const w of para.split(' ')) {
+          const t = cur.length ? cur + ' ' + w : w;
+          if (cur.length && this._pftMeasure(fontName, t) > width) { out.push(cur); cur = w; } else cur = t;
+        }
+        out.push(cur);
+      }
+      return out;
+    }
+
+    // HudFrame.Bracket: an edge rule (palette 0xf8), a face rule beside it (0xfc) and a 4 px stub at each end.
+    _hudBracket(ctx, x, top, dir, bottom) {
+      const step = dir < 0 ? -1 : 1, face = this._guiColor(0xfc), edge = this._guiColor(0xf8);
+      ctx.fillStyle = edge; ctx.fillRect(x, top, 1, bottom - top + 1);
+      ctx.fillStyle = face; ctx.fillRect(x + step, top, 1, bottom - top + 1);
+      const sx = Math.min(x + step, x + step + dir);
+      ctx.fillRect(sx, top, Math.abs(dir) + 1, 1);
+      ctx.fillRect(sx, bottom, Math.abs(dir) + 1, 1);
+    }
+
+    _guiColor(index) {
+      const c = this._guiPalette && this._guiPalette[index];
+      return c || ({ 0xf3: '#ff0000', 0xf8: '#008000', 0xfc: '#00ff00' }[index] || '#00ff00');
+    }
+
+    _drawHudOverlay(hctx, cssW, cssH, demo, timeSec, ms, cam, basis, sx, sy, hud, livePlayers, scene, isExport) {
+      this._timelineRect = null;
+      const project = pt => {
+        const d = sub(pt, cam.pos);
+        const z = dot(d, basis.forward);
+        if (z < 0.35) return null;
+        return [cssW * 0.5 + (dot(d, basis.right) * sx / z) * cssW * 0.5, cssH * 0.5 - (dot(d, basis.up) * sy / z) * cssH * 0.5, z];
+      };
+      const spr = k => this._hudImages.get(k) || null;
+      const prevSmooth = hctx.imageSmoothingEnabled;
+
+      // Red damage flash vignette when hit
+      if (this.showHud && hud && hud.damageFlash > 0.03 && cam.firstPerson) {
+        const a = clamp(hud.damageFlash * 0.40, 0, 0.42);
+        const grad = hctx.createRadialGradient(cssW * 0.5, cssH * 0.5, cssH * 0.22, cssW * 0.5, cssH * 0.5, cssW * 0.65);
+        grad.addColorStop(0, 'rgba(220, 28, 18, 0)');
+        grad.addColorStop(1, `rgba(220, 28, 18, ${a.toFixed(3)})`);
+        hctx.fillStyle = grad;
+        hctx.fillRect(0, 0, cssW, cssH);
+      }
+
+      // World Player IFF Chevrons (stock Tribes 1 H_Friend.bmp green / H_Foe.bmp red)
+      if (this.showLabels) {
+        const viewerTeam = (cam.focus && cam.focus.team >= 0) ? cam.focus.team : -1;
+        const imgFriend = spr('friend');
+        const imgFoe = spr('foe');
+        hctx.font = 'bold 11px "Segoe UI", Tahoma, sans-serif';
+        hctx.textAlign = 'center';
+        hctx.imageSmoothingEnabled = false;
+        for (const p of livePlayers) {
+          if (p.ghost === cam.hideGhost || p.mounted) continue;
+          const scr = project([p.x, p.y, p.z + 2.35]);
+          if (!scr || scr[0] < 0 || scr[0] > cssW || scr[1] < 0 || scr[1] > cssH || scr[2] > 650) continue;
+          const isFriendly = viewerTeam >= 0 ? (p.team === viewerTeam) : (p.team === 0);
+          const chevron = isFriendly ? imgFriend : imgFoe;
+          const cx = Math.round(scr[0]), cy = Math.round(scr[1]);
+          if (chevron) {
+            hctx.drawImage(chevron, cx - Math.floor(chevron.width / 2), cy - chevron.height - 2);
+          } else {
+            hctx.fillStyle = isFriendly ? '#28f030' : '#f03028';
+            hctx.beginPath();
+            hctx.moveTo(cx - 5, cy - 11); hctx.lineTo(cx + 5, cy - 11); hctx.lineTo(cx, cy - 3);
+            hctx.closePath(); hctx.fill();
+          }
+          const label = p.hasFlag ? '⚑ ' + p.name : p.name;
+          const ty = cy - 16;
+          hctx.fillStyle = 'rgba(0, 0, 0, 0.82)';
+          hctx.fillText(label, cx + 1, ty + 1);
+          hctx.fillStyle = p.hasFlag ? '#ffe45e' : (isFriendly ? '#38f444' : '#ff4838');
+          hctx.fillText(label, cx, ty);
+        }
+      }
+
+      // Stock Tribes 1 Center Reticle (H_Reticle.bmp) in 1st Person / Recorded modes
+      if (cam.firstPerson) {
+        const mx = Math.round(cssW * 0.5), my = Math.round(cssH * 0.5);
+        const ret = spr('reticle');
+        if (ret) {
+          hctx.imageSmoothingEnabled = false;
+          const rw = ret.width * this._hudScale(cssH), rh = ret.height * this._hudScale(cssH);
+          hctx.drawImage(ret, mx - Math.floor(rw / 2), my - Math.floor(rh / 2), rw, rh);
+        } else {
+          hctx.strokeStyle = 'rgba(56, 245, 76, 0.9)';
+          hctx.lineWidth = 1.5;
+          hctx.beginPath();
+          hctx.moveTo(mx - 8, my); hctx.lineTo(mx - 3, my);
+          hctx.moveTo(mx + 3, my); hctx.lineTo(mx + 8, my);
+          hctx.moveTo(mx, my - 8); hctx.lineTo(mx, my - 3);
+          hctx.moveTo(mx, my + 3); hctx.lineTo(mx, my + 8);
+          hctx.stroke();
+        }
+      }
+
+      if (!this.showHud) {
+        hctx.imageSmoothingEnabled = prevSmooth;
+        return;
+      }
+
+      hctx.imageSmoothingEnabled = false;
+      // Stock Tribes 1 HUD (play.gui / FearGui controls) laid out in its native 640x480 units at an integer scale.
+      const S = this._hudScale(cssH);
+      const W = cssW / S, H = cssH / S;
+      hctx.save();
+      hctx.scale(S, S);
+      const pft = (name, text, x, y, fallbackCss) => this._pftText(hctx, name, text, x, y, fallbackCss);
+
+      // 1. healthHud (0,0) and jetPackHud (0,35): hudtrans bezel, HH/HJ icon, 85 px clipped fill between end caps.
+      if (hud) {
+        const border = spr('hudtrans');
+        const bar = (oy, flip, icon, iconY, clipY, frac, endImg, fillCss) => {
+          if (border) {
+            if (flip) { hctx.save(); hctx.translate(0, oy + 33); hctx.scale(1, -1); hctx.drawImage(border, 1, 0, 128, 32); hctx.restore(); }
+            else hctx.drawImage(border, 1, oy + 1, 128, 32);
+          } else { hctx.fillStyle = 'rgba(0, 0, 0, 0.45)'; hctx.fillRect(1, oy + 1, 128, 32); }
+          if (icon) hctx.drawImage(icon, 5, oy + iconY);
+          const width = frac > 0 ? clamp(Math.floor(frac * 85), 1, 85) : 0;
+          if (!width) return;
+          hctx.save();
+          hctx.beginPath(); hctx.rect(37, oy + clipY, width, 13); hctx.clip();
+          hctx.fillStyle = fillCss;
+          hctx.fillRect(37 + 6, oy + clipY, 72, 13);
+          if (endImg) {
+            hctx.drawImage(endImg, 37, oy + clipY, 6, 13);
+            hctx.save(); hctx.translate(37 + 84, oy + clipY); hctx.scale(-1, 1); hctx.drawImage(endImg, 0, 0, 6, 13); hctx.restore();
+          }
+          hctx.restore();
+        };
+        const hw = hud.health > 0 ? clamp(Math.floor(hud.health * 85), 1, 85) : 0;
+        if (hw >= 1 && hw <= 27) { if (this._lowHealthSince == null) this._lowHealthSince = timeSec; } else this._lowHealthSince = null;
+        const red = this._lowHealthSince != null ? ((Math.floor((timeSec - this._lowHealthSince) * 1000) >> 9) & 1) === 0 : hw < 28;
+        const level = hw >= 57 ? 'Green' : hw >= 28 ? 'Yellow' : 'Red';
+        bar(0, false, spr(red ? 'hhIconRed' : 'hhIconGreen'), 3, 10, hud.health, spr('hhEnd' + level),
+          level === 'Green' ? '#00ff00' : level === 'Yellow' ? '#ffff00' : '#ff0000');
+        bar(35, true, spr('hjIconGreen'), 8, 11, hud.energy, spr('hjEndGreen'), 'rgb(4, 197, 252)');
+      }
+
+      // 2. chatDisplayHud (195,11), FearGuiChatDisplay: 370 wide, lines * font height + 6 high, half shade, a bracket
+      // each side, text wrapped to the width - 8 and drawn at x + 10, the last line 6 above the bottom.
+      {
+        const fontOf = t => t === 0 ? 'if_w_10b.pft' : (t === 1 || t === 4) ? 'sf_red_10b.pft' : t === 3 ? 'if_g_10b.pft' : 'sf_yellow_10b.pft';
+        const cssOf = t => t === 0 ? '#ffffff' : (t === 1 || t === 4) ? '#ff2020' : t === 3 ? '#00ff00' : '#ffff00';
+        const fh = name => (this._hudFonts.get(name) || {}).height || 13;
+        const lines = 5, lh = fh('if_w_10b.pft');
+        const chatW = Math.min(370, W - 1), chatX = Math.min(195, W - chatW);
+        const rows = [];
+        if (demo.marks && demo.marks.length) {
+          for (let i = demo.marks.length - 1; i >= 0 && rows.length < lines; i--) {
+            const m = demo.marks[i];
+            if (m.ms > ms) continue;
+            if (ms - m.ms > 12000) break;
+            if (m.msgType === undefined || m.msgType < 0) continue; // synthetic studio Kill/Death/Capture/Trigger marks
+            const clean = stripWaveTag(m.text);
+            if (!clean) continue;
+            const wrapped = this._pftWrap(fontOf(m.msgType), clean, chatW - 8);
+            for (let r = wrapped.length - 1; r >= 0 && rows.length < lines; r--) rows.push({ text: wrapped[r], type: m.msgType });
+          }
+        }
+        if (rows.length) {
+          const h = lines * lh + 6;
+          hctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+          hctx.fillRect(chatX, 11, chatW, h);
+          this._hudBracket(hctx, chatX, 11, 4, 11 + h - 1);
+          this._hudBracket(hctx, chatX + chatW - 1, 11, -4, 11 + h - 1);
+          hctx.save();
+          hctx.beginPath(); hctx.rect(chatX, 11, chatW, h); hctx.clip();
+          let y = 11 + h - 6;
+          for (const row of rows) y -= fh(fontOf(row.type));
+          for (let r = rows.length - 1; r >= 0; r--) {
+            pft(fontOf(rows[r].type), rows[r].text, chatX + 10, y, cssOf(rows[r].type));
+            y += fh(fontOf(rows[r].type));
+          }
+          hctx.restore();
+        }
+      }
+
+      // 3. sensorHUD (496,0 -> right-anchored): ping.bmp base clipped to 32x23; compassHud (576,168): Compass.bmp,
+      // rotating N/E/S/W, fixed red heading line and the 000 waypoint distance.
+      {
+        const sensor = spr('sensorBase');
+        if (sensor) hctx.drawImage(sensor, 0, 0, 32, 23, W - 144, 0, 32, 23);
+        // FGHSensorPing: jammed shows HP_Supressed; pinged cycles Lo, Med, Hi, Hi, Hi, Hi at 10 Hz, centred on the control.
+        if (hud && hud.sensor) {
+          const step = Math.floor(hud.sensorSec * 10) % 6;
+          const ov = spr(hud.sensor === 2 ? 'pingJammed' : step === 0 ? 'pingLo' : step === 1 ? 'pingMed' : 'pingHi');
+          if (ov) hctx.drawImage(ov, W - 144 + ((32 - ov.width) >> 1), (23 - ov.height) >> 1);
+        }
+        // FearGui::CompassHud: the letters and ticks are polylines (palette 0xfc) turned by the yaw about the bitmap
+        // centre (31.5, 31.5), a fixed red needle (0xf3) and "000" at (trunc(cx + 1 - w/2), trunc(cy - fontHeight + 3)).
+        const comp = spr('compass');
+        const x0 = W - 64, y0 = 168, cx = x0 + 31.5, cy = y0 + 31.5;
+        if (comp) hctx.drawImage(comp, x0, y0, 64, 64);
+        const sn = Math.sin(cam.yaw), cs = Math.cos(cam.yaw);
+        hctx.fillStyle = this._guiColor(0xfc);
+        for (const line of COMPASS_GLYPHS) {
+          for (let i = 0; i + 3 < line.length; i += 2) {
+            hudLine(hctx, Math.trunc(cx + line[i] * cs - line[i + 1] * sn), Math.trunc(cy + line[i + 1] * cs + line[i] * sn),
+              Math.trunc(cx + line[i + 2] * cs - line[i + 3] * sn), Math.trunc(cy + line[i + 3] * cs + line[i + 2] * sn));
+          }
+        }
+        hctx.fillStyle = this._guiColor(0xf3);
+        hudLine(hctx, Math.trunc(cx), Math.trunc(cy) - 28, Math.trunc(cx), Math.trunc(cy) - 13);
+        const dw = this._pftMeasure('if_g_8.pft', '000');
+        pft('if_g_8.pft', '000', Math.trunc(cx + 1 - (dw >> 1)), Math.trunc(cy - ((this._hudFonts.get('if_g_8.pft') || {}).height || 8) + 3), '#00ff00');
+
+        // Team scores with the stock objective flag icons (flag_atbase / flag_notatbase) under the compass
+        const scores = sampleTeamScores(scene.teamNames, scene.teamScores, ms);
+        if (scores.length >= 2) {
+          if (scene._hasFlagCarry === undefined)
+            scene._hasFlagCarry = scene.actors.some(a => a.kind === 'Player' && a.samples.some(s => (s[6] | 0) & 64));
+          const carriers = new Set(livePlayers.filter(p => p.hasFlag).map(p => p.team));
+          const rowH = scene._hasFlagCarry ? 40 : 16, pw = scene._hasFlagCarry ? 96 : 64;
+          const px0 = W - pw, py0 = y0 + 64 + 4;
+          hctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
+          hctx.fillRect(px0, py0, pw, rowH * scores.length + 4);
+          for (let i = 0; i < scores.length; i++) {
+            const sc = scores[i];
+            const ry = py0 + 2 + i * rowH;
+            let tx = px0 + 4;
+            if (scene._hasFlagCarry) {
+              // A flag is out when someone on another team carries one; with more than two teams the carrier's target is unknown.
+              const taken = scores.length === 2 && [...carriers].some(t => t !== sc.team);
+              const icon = spr(taken ? 'flagTaken' : 'flagBase');
+              if (icon) hctx.drawImage(icon, px0 + 2, ry);
+              tx = px0 + 44;
+            }
+            const ty = ry + (rowH - 12) / 2;
+            pft('if_w_10b.pft', sc.abbr, tx, ty, teamCss(sc.team));
+            const s2 = String(sc.score), sw2 = this._pftMeasure('if_g_10b.pft', s2);
+            pft('if_g_10b.pft', s2, px0 + pw - 4 - sw2, ty, '#00ff00');
+          }
+        }
+      }
+
+      // 4. weaponHud (0,404 -> bottom-anchored): CurrentWeaponHud wedge frame, 22 px rows of icon + ammoSh count plate.
+      if (hud) {
+        const wShapes = scene.weaponShapes || [];
+        const pNames = scene.packNames || [];
+        const wId = (hud.weaponId >= 0) ? hud.weaponId : (cam.focus && cam.focus.weaponId >= 0 ? cam.focus.weaponId : -1);
+        const wShape = (wId >= 0 && wId < wShapes.length) ? wShapes[wId] : '';
+        const pName = (hud.packId >= 0 && hud.packId < pNames.length) ? pNames[hud.packId] : '';
+        const rows = [];
+        if (wId >= 0) rows.push({ icon: spr(this._weaponHudKey(wShape)), count: hud.ammo < 0 ? -1 : hud.ammo, on: true });
+        if (hud.packId >= 0) rows.push({ icon: spr(this._packHudKey(pName)), count: null, on: true });
+        // Grenades, mines and repair kits share the frame (the released HUD shows them only in the inventory screen)
+        rows.push({ icon: spr('i_grenade'), count: hud.grenades, on: hud.grenades > 0 });
+        rows.push({ icon: spr('i_mine'), count: hud.mines, on: hud.mines > 0 });
+        rows.push({ icon: spr('i_kit'), count: hud.kit, on: hud.kit > 0 });
+        const h = rows.length * 22 + 10, oy = H - h;
+        const off = [2, 8, 8, 2, 24, 2, 30, 8];
+        hctx.fillStyle = 'rgba(1, 1, 1, 0.59)';
+        hctx.beginPath();
+        for (let i = 0; i < 4; i++) hctx[i ? 'lineTo' : 'moveTo'](off[i * 2], oy + off[i * 2 + 1]);
+        for (let i = 3; i >= 0; i--) hctx.lineTo(off[i * 2], oy + h - off[i * 2 + 1]);
+        hctx.closePath(); hctx.fill();
+        hctx.strokeStyle = '#00ff00'; hctx.lineWidth = 1;
+        hctx.beginPath();
+        for (const d of [7, 8, 9]) { hctx.moveTo(0, oy + d + 0.5); hctx.lineTo(d, oy + 0.5); hctx.moveTo(0, oy + h - 1 - d + 0.5); hctx.lineTo(d, oy + h - 0.5); }
+        hctx.stroke();
+        hctx.fillStyle = '#00ff00';
+        hctx.fillRect(7, oy, 10, 2); hctx.fillRect(7, oy + h - 2, 10, 2); hctx.fillRect(0, oy + 7, 2, h - 14);
+        const plate = spr('ammoSh');
+        for (let i = 0; i < rows.length; i++) {
+          const r = rows[i], y = oy + 7 + i * 22;
+          if (r.icon) { hctx.globalAlpha = r.on ? 1 : 0.5; hctx.drawImage(r.icon, 4, y); hctx.globalAlpha = 1; }
+          if (r.count === null) continue;
+          if (plate) hctx.drawImage(plate, 32, y);
+          if (r.count < 0) {
+            const inf = spr(r.on ? 'infinity' : 'infinityOff') || spr('infinity');
+            if (inf) hctx.drawImage(inf, 36, y + 5);
+          } else {
+            const f = r.on ? 'if_g_8.pft' : 'if_dg_8.pft';
+            const txt = String(Math.min(999, r.count)), box = this._pftMeasure(f, '888');
+            pft(f, txt, 34 + Math.floor((box - this._pftMeasure(f, txt)) / 2), y - 1, r.on ? '#00ff00' : '#006400');
+          }
+        }
+      }
+      hctx.restore();
+
+      // Subtle loading indicator only while initial Tribes archives are still streaming in
+      if (this.assetStats.loading && !isExport) {
+        hctx.font = '11px Consolas, monospace';
+        hctx.textAlign = 'right';
+        hctx.fillStyle = 'rgba(136, 240, 150, 0.85)';
+        hctx.fillText('Loading Tribes files…', cssW - 10, cssH - 10);
+      }
+
+      hctx.imageSmoothingEnabled = prevSmooth;
+    }
+
+    _flushTranslucent() {
+      if (!this._translucentDraws.length) return;
+      const { gl, texU } = this.gpu;
+      gl.enable(gl.BLEND);
+      gl.depthMask(false);
+      for (const item of this._translucentDraws) {
+        if (item.b.flags & 2) gl.blendFunc(gl.ONE, gl.ONE);
+        else gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.uniform3fv(texU.uModelPos, item.pos);
+        gl.uniformMatrix3fv(texU.uModelRot, false, item.rotMat3);
+        gl.uniform3fv(texU.uTint, item.tint);
+        this._setPose(item.pose, item.parts);
+        this._bindAndDrawBatch(item.b, item.normSkin, item.frame ?? -1);
+      }
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+      this._translucentDraws.length = 0;
+    }
+
+    render(demo, timeSec, sizeOverride = null) {
+      const glCanvas = this.glCanvas, hudCanvas = this.hudCanvas;
+      const cssW = sizeOverride ? sizeOverride.w : Math.max(320, hudCanvas.clientWidth || 960);
+      const cssH = sizeOverride ? sizeOverride.h : Math.max(200, hudCanvas.clientHeight || 540);
+      const dpr = sizeOverride ? 1 : Math.min(window.devicePixelRatio || 1, document.fullscreenElement ? 2 : 1.5);
+      const cw = Math.round(cssW * dpr), ch = Math.round(cssH * dpr);
+      if (glCanvas.width !== cw || glCanvas.height !== ch) { glCanvas.width = cw; glCanvas.height = ch; }
+      if (hudCanvas.width !== cw || hudCanvas.height !== ch) { hudCanvas.width = cw; hudCanvas.height = ch; }
+
+      const hctx = this.hudCtx;
+      hctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      hctx.clearRect(0, 0, cssW, cssH);
+
+      if (!demo || !demo.scene) {
+        if (this.gpu) {
+          const gl = this.gpu.gl;
+          gl.viewport(0, 0, cw, ch);
+          gl.clearColor(0.06, 0.09, 0.10, 1);
+          gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        }
+        hctx.fillStyle = '#94aaa4';
+        hctx.font = '18px Segoe UI, sans-serif';
+        hctx.textAlign = 'center';
+        hctx.fillText('Drop a .rec file to open the 3D replay viewer', cssW / 2, cssH / 2);
+        return;
+      }
+
+      this._lastDemo = demo;
+      this._ensureFallbackBuffers(demo);
+      const ms = timeSec * 1000;
+      const scene = demo.scene;
+      const hud = sampleHud(scene.hudSamples, ms);
+      const players = [];
+      const vehicles = [];
+      const projectiles = [];
+      for (const actor of scene.actors) {
+        if (actor.kind === 'Player') {
+          const p = samplePlayer(actor, ms);
+          if (p) { p.actor = actor; players.push(p); }
+        } else if (actor.kind === 'Vehicle') {
+          const v = sampleVehicle(actor, ms);
+          if (v) vehicles.push(v);
+        } else if (actor.kind === 'Projectile' && this.showProjectiles) {
+          const pr = sampleProjectile(actor, ms, scene.gravity || -20.0);
+          if (pr) projectiles.push(pr);
+        }
+      }
+      const ctrl = sampleControl(scene.controls, ms);
+      const cam = this._resolveCamera(demo, ms, players, vehicles, ctrl);
+      const basis = cameraBasis(cam.yaw, cam.pitch);
+      // Stock $pref::PlayerFov is horizontal (default 90); the vertical extent follows the aspect.
+      const sx = 1 / Math.tan((this.fov * Math.PI) / 360);
+      const sy = sx * (cssW / cssH);
+
+      // Sun & sky colors from the demo (keep legible fallback if sky/haze is zeroed)
+      const rawSky = scene.skyColor;
+      const rawHaze = scene.hazeColor;
+      const brightEnough = c => c && (c[0] + c[1] + c[2]) > 0.15;
+      const skyCol = brightEnough(rawSky) ? rawSky : [0.28, 0.46, 0.68];
+      const hazeCol = brightEnough(rawHaze) ? rawHaze : [0.58, 0.67, 0.72];
+      const az = scene.sun?.azimuth ?? 0.8;
+      const inc = scene.sun?.incidence ?? 0.75;
+      const sunDir = [Math.cos(inc) * Math.sin(az), Math.cos(inc) * Math.cos(az), Math.max(0.32, Math.sin(inc))];
+      const sunLen = hypot3(sunDir[0], sunDir[1], sunDir[2]) || 1;
+      sunDir[0] /= sunLen; sunDir[1] /= sunLen; sunDir[2] /= sunLen;
+      const sunCol = scene.sun?.intensity || [0.92, 0.90, 0.84];
+      const rawAmb = scene.sun?.ambient || [0.48, 0.50, 0.54];
+      const ambCol = [Math.max(0.42, rawAmb[0]), Math.max(0.44, rawAmb[1]), Math.max(0.46, rawAmb[2])];
+      const wideCam = this.mode === 'overview' || this.mode === 'free';
+      const fogStart = wideCam ? 650 : Math.max(180, scene.terrain?.hazeDistance || 350);
+      const fogEnd = wideCam ? 2600 : Math.max(fogStart + 350, scene.terrain?.visibleDistance || 1400);
+
+      const dynTris = [];
+      const dynLines = [];
+
+      if (this.gpu) {
+        const { gl, skyProg, skyBuf, skyAttr, skyU, texProg, texU, colProg, colAttr, colU } = this.gpu;
+        gl.viewport(0, 0, cw, ch);
+        gl.clearColor(hazeCol[0], hazeCol[1], hazeCol[2], 1);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+        // 1. Sky dome gradient
+        gl.disable(gl.DEPTH_TEST);
+        gl.depthMask(false);
+        gl.useProgram(skyProg);
+        gl.uniform3fv(skyU.uForward, basis.forward);
+        gl.uniform3fv(skyU.uRight, basis.right);
+        gl.uniform3fv(skyU.uUp, basis.up);
+        gl.uniform3fv(skyU.uSkyColor, skyCol);
+        gl.uniform3fv(skyU.uHazeColor, hazeCol);
+        gl.uniform3fv(skyU.uSunDir, sunDir);
+        gl.uniform2f(skyU.uInvScale, 1 / sx, 1 / sy);
+        gl.bindBuffer(gl.ARRAY_BUFFER, skyBuf);
+        gl.enableVertexAttribArray(skyAttr);
+        gl.vertexAttribPointer(skyAttr, 2, gl.FLOAT, false, 0, 0);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        gl.depthMask(true);
+        gl.enable(gl.DEPTH_TEST);
+
+        // 2. Textured Tribes World (Terrain + Interiors + DTS shapes)
+        gl.useProgram(texProg);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.uniform1i(texU.uTex, 0);
+        gl.uniform3fv(texU.uEye, cam.pos);
+        gl.uniform3fv(texU.uRight, basis.right);
+        gl.uniform3fv(texU.uUp, basis.up);
+        gl.uniform3fv(texU.uForward, basis.forward);
+        gl.uniform2f(texU.uScale, sx, sy);
+        gl.uniform2f(texU.uClip, 0.25, 6000);
+        gl.uniform3fv(texU.uSunDir, sunDir);
+        gl.uniform3fv(texU.uSunCol, sunCol);
+        gl.uniform3fv(texU.uAmbCol, ambCol);
+        gl.uniform3fv(texU.uFogColor, hazeCol);
+        gl.uniform1f(texU.uFogStart, fogStart);
+        gl.uniform1f(texU.uFogEnd, fogEnd);
+
+        // Terrain cells
+        if (this._terrainGpu) {
+          gl.uniform1f(texU.uLightMap, this.terrainLightMap === false ? 2 : 1); // false: debug view, light map off (sun shading)
+          for (const cell of this._terrainGpu.cells) {
+            this._drawTexturedMesh(this._terrainGpu.batches, [cell[0], cell[1], 0], IDENTITY_MAT3);
+          }
+          gl.uniform1f(texU.uLightMap, 0);
+        }
+
+        // Static interiors and DTS shapes active at current timestamp
+        if (this.showStatics && scene.statics) {
+          for (const s of scene.statics) {
+            if (s.startMs !== undefined && (ms < s.startMs || ms > s.endMs)) continue;
+            const dist = hypot3(s.x - cam.pos[0], s.y - cam.pos[1], s.z - cam.pos[2]);
+            if (dist > fogEnd + 300) continue;
+            const key = (s.shape || '').toLowerCase();
+            if (s.kind === 'Interior') {
+              const mesh = this._interiors.get(key);
+              if (mesh) {
+                this._drawTexturedMesh(mesh.batches, [s.x, s.y, s.z], tribesEulerMat3(s.rotX || 0, s.rotY || 0, s.rotZ || 0));
+              } else if (!this.assetStats.active) {
+                pushBox(dynTris, s.x, s.y, s.z + 5.5, 14, 14, 11, s.rotZ || 0, [0.28, 0.36, 0.42]);
+              }
+            } else {
+              const mesh = this._shapes.get(key) || this._shapes.get(key + '.dts');
+              if (mesh) {
+                this._drawTexturedMesh(mesh.batches, [s.x, s.y, s.z], tribesEulerMat3(s.rotX || 0, s.rotY || 0, s.rotZ || 0));
+              } else if (!this.assetStats.active) {
+                const col = s.team >= 0 ? teamRgb(s.team).map(v => v * 0.8) : [0.5, 0.6, 0.58];
+                pushBox(dynTris, s.x, s.y, s.z + 1.2, 2.2, 2.2, 2.4, s.rotZ || 0, col);
+              }
+            }
+          }
+        }
+
+        // Players (real DTS armor + skin + held weapon + backpack + carried flag + real jet flame!)
+        const wShapes = scene.weaponShapes || [];
+        const pShapes = scene.packShapes || [];
+        for (const p of players) {
+          if (this.showTrails && p.ghost !== cam.hideGhost) {
+            const col = teamRgb(p.team);
+            const list = p.actor.samples;
+            const tMin = ms - 2600;
+            let prev = null;
+            for (let k = p.sampleIndex; k >= 0; k--) {
+              const s = list[k];
+              if (s[0] < tMin || ((s[6] | 0) & 16)) break;
+              const pt = [s[1], s[2], s[3] + 0.9];
+              if (prev && hypot3(pt[0] - prev[0], pt[1] - prev[1], pt[2] - prev[2]) < 35) {
+                const fade = clamp(1 - (ms - s[0]) / 2600, 0.15, 0.95);
+                pushLine(dynLines, prev, pt, [col[0] * fade, col[1] * fade, col[2] * fade]);
+              }
+              prev = pt;
+            }
+          }
+          if (p.ghost === cam.hideGhost) continue;
+          if (p.mounted && cam.firstPerson && cam.vehicleGhost >= 0) continue;
+          const shapeKey = (p.shape || 'larmor.dts').toLowerCase();
+          const mesh = this._shapes.get(shapeKey) || this._shapes.get(shapeKey + '.dts') || this._shapes.get('larmor') || this._shapes.get('larmor.dts');
+          const cy = Math.cos(p.yaw), sy2 = Math.sin(p.yaw);
+          const pRight = [cy, sy2, 0];
+          const pFwd = [-sy2, cy, 0];
+          let flameXf = [[p.x, p.y, p.z], tribesEulerMat3(0, 0, p.yaw)];
+          if (mesh) {
+            // Real DTS armor animation (run/runback/side/jet/fall/crouch/die*/pilot); without sequences fall back to a tipped corpse
+            const [seqName, seqTime] = mesh.anim ? playerSequence(mesh.anim, p, timeSec) : [null, 0];
+            const pose = mesh.anim ? blendTransition(p.actor, seqName, samplePose(mesh.anim, seqName, seqTime), ms) : null;
+            const animatedDeath = p.dead && seqName;
+            const rot = (p.dead && !animatedDeath) ? tribesEulerMat3(-Math.PI * 0.48, 0, p.yaw) : tribesEulerMat3(0, 0, p.yaw);
+            const zOff = (p.dead && !animatedDeath) ? 0.25 : p.mounted ? 0.45 : 0;
+            this._drawTexturedMesh(mesh.batches, [p.x, p.y, p.z + zOff], rot, p.skin, p.dead ? [0.65, 0.65, 0.65] : [1, 1, 1], pose);
+            flameXf = this._mountNode(mesh.anim, pose, p, rot, [0, 0, 0], [0, 0, 0], 'dummy lowback');
+            // Held weapon (slot 0)
+            if (!p.dead && !p.mounted && p.weaponId >= 0 && p.weaponId < wShapes.length) {
+              const wk = wShapes[p.weaponId].toLowerCase();
+              const wm = this._shapes.get(wk) || this._shapes.get(wk + '.dts');
+              if (wm) {
+                // Mount point 0: the armor's animated "dummy hand" position with a pitch-only rotation, then the image's node-0 default.
+                const hand = nodeMatrix(mesh.anim, pose, 'dummy hand');
+                const hp = hand ? mat3Apply(rot, [hand[3], hand[7], hand[11]])
+                  : add(add(mul(pRight, 0.30), mul(pFwd, 0.34)), [0, 0, p.crouching ? 0.95 : 1.32]);
+                const [lPos, lRot] = imageLocal((scene.weaponMounts || [])[p.weaponId], [p.x + hp[0], p.y + hp[1], p.z + hp[2]], tribesEulerMat3(p.pitch, 0, p.yaw));
+                const [wPos, wRot] = this._imageXf(wm.anim, lPos, lRot);
+                const [wx, wy, wz] = wPos;
+                const wImage = (scene.weaponMounts || [])[p.weaponId];
+                const wPose = weaponPose(wm.anim, p.fireAgeSec, 99, timeSec, wImage ? wImage[7] | 0 : 0);
+                this._drawTexturedMesh(wm.batches, wPos, wRot, '', [1, 1, 1], wPose);
+                if (p.fireAgeSec < 0.08) {
+                  const mf = (1 - p.fireAgeSec / 0.08) * 0.85;
+                  const mz = nodeMatrix(wm.anim, wPose, 'dummy muzzle');
+                  const tip = mz ? add([wx, wy, wz], mat3Apply(wRot, [mz[3], mz[7], mz[11]]))
+                    : [wx + pFwd[0] * 0.55, wy + pFwd[1] * 0.55, wz + 0.12 + Math.sin(p.pitch) * 0.45];
+                  this._pushBillboard(true, this._effectTex('flashExp', p.fireAgeSec / 0.08), tip, 0.55, basis, [1.0, 0.88, 0.55, mf], ms * 0.02);
+                }
+              }
+            }
+            // Mounted backpack (slot 1)
+            if (!p.dead && !p.mounted && p.packId >= 0 && p.packId < pShapes.length) {
+              const pk = pShapes[p.packId].toLowerCase();
+              const pm = this._shapes.get(pk) || this._shapes.get(pk + '.dts');
+              if (pm) {
+                // Packs: the image's mount node (normally 2, "dummy midback", full node rotation), then its datablock mountOffset/mountRotation
+                const pMount = (scene.packMounts || [])[p.packId];
+                const nodeKey = ['dummy hand', 'dummy unused', 'dummy midback', 'dummy lowback'][pMount ? pMount[0] : 2] || 'dummy midback';
+                const [bPos, bRot] = this._mountNode(mesh.anim, pose, p, rot, [0, 0, 0], add(mul(pFwd, -0.30), [0, 0, p.crouching ? 0.72 : 1.15]), nodeKey);
+                const [lPos, lRot] = imageLocal(pMount || [2, 0, -0.05, 0, 0, 0, 0], bPos, bRot);
+                const [ipPos, ipRot] = this._imageXf(pm.anim, lPos, lRot);
+                this._drawTexturedMesh(pm.batches, ipPos, ipRot, '', [1, 1, 1],
+                  pm.anim ? samplePose(pm.anim, 'activation', 99) : null);
+              }
+            }
+            // Carried flag: stock flag image is mount point 2 with mountOffset { 0, 0, -0.35 }
+            if (!p.dead && p.hasFlag) {
+              const fm = this._shapes.get('flag') || this._shapes.get('flag.dts');
+              if (fm) {
+                const [fPos, fRot] = this._mountNode(mesh.anim, pose, p, rot, [0, 0, -0.35], add(mul(pFwd, -0.38), [0, 0, p.crouching ? 0.8 : 1.2]));
+                const [ifPos, ifRot] = this._imageXf(fm.anim, fPos, fRot);
+                this._drawTexturedMesh(fm.batches, ifPos, ifRot);
+              }
+            }
+          } else {
+            const col = teamRgb(p.team);
+            const bodyCol = p.dead ? col.map(v => v * 0.45) : col;
+            if (p.dead) pushBox(dynTris, p.x, p.y, p.z + 0.25, 0.7, 1.7, 0.42, p.yaw, bodyCol);
+            else {
+              const h = p.crouching ? 0.85 : 1.25;
+              pushBox(dynTris, p.x, p.y, p.z + h * 0.5, 0.75, 0.5, h, p.yaw, bodyCol);
+              pushBox(dynTris, p.x, p.y, p.z + h + 0.25, 0.42, 0.42, 0.42, p.yaw, bodyCol.map(v => Math.min(1, v + 0.18)));
+            }
+          }
+          // Stock armor flameShape (lflame / mflame / hflame), mounted on the armor's "dummy lowback" node.
+          // Its cel sequence is the ignition; once lit, alternate the last two cels for the flicker.
+          if (!p.dead && !p.mounted && p.jetting) {
+            const flameName = shapeKey.startsWith('h') ? 'hflame' : shapeKey.startsWith('m') ? 'mflame' : 'lflame';
+            const fm = this._shapes.get(flameName) || this._shapes.get(flameName + '.dts') || this._shapes.get('lflame') || this._shapes.get('lflame.dts');
+            if (fm) {
+              let frame = -1;
+              if (fm.morph) {
+                const fc = fm.morph.frameCount;
+                frame = p.jetSec < fm.morph.duration ? morphFrame(fm.morph, p.jetSec)
+                  : fc - 1 - (Math.floor(timeSec * 30 + p.ghost) & 1);
+              }
+              const glow = 0.85 + 0.15 * Math.sin(timeSec * 47 + p.ghost * 3.1);
+              this._drawTexturedMesh(fm.batches, flameXf[0], flameXf[1], '', [glow, glow, glow], frame);
+            }
+          }
+          // Exhaust smoke puffs (stock smoke bitmaps) left along the recent jetting path
+          if (!p.dead && !p.mounted && p.ghost !== cam.hideGhost) {
+            const list = p.actor.samples;
+            const heavy = shapeKey.startsWith('h');
+            for (let k = p.sampleIndex, n = 0; k >= 0 && n < 10; k--, n++) {
+              const s = list[k];
+              const age = (ms - s[0]) / 1000;
+              if (age > 0.9 || ((s[6] | 0) & 16)) break;
+              if (!((s[6] | 0) & 2) || age < 0.05) continue;
+              const f = age / 0.9;
+              const pz = s[3] + (heavy ? 0.55 : 1.2) - f * 0.6; // below the flame: heavy hip thrusters, light/medium lowback
+              this._pushBillboard(false, this._effectTex('rsmoke', f), [s[1], s[2], pz], (heavy ? 0.45 : 0.3) + f * 0.9, basis,
+                [0.78, 0.78, 0.76, 0.32 * (1 - f)], (s[0] * 0.013) % 6.28);
+            }
+          }
+        }
+
+        // Vehicles (full 3D pitch/roll/yaw rotation!)
+        for (const v of vehicles) {
+          const vk = (v.shape || '').toLowerCase();
+          const vm = this._shapes.get(vk) || this._shapes.get(vk + '.dts');
+          if (vm) this._drawTexturedMesh(vm.batches, [v.x, v.y, v.z], tribesEulerMat3(v.rotX || 0, v.rotY || 0, v.rotZ || 0));
+          else pushBox(dynTris, v.x, v.y, v.z + 1.0, 3.6, 5.2, 1.5, v.rotZ || 0, teamRgb(v.team));
+        }
+
+        // Projectiles (real DTS models oriented in 3D + glowing Tribes trails, smoke puffs, and volumetric beams)
+        for (const pr of projectiles) {
+          if (pr.exploded) continue; // rendered via scene.explosions below with real animated Tribes flipbooks
+          if (pr.beam) {
+            const pA = [pr.x, pr.y, pr.z], pB = [pr.ex, pr.ey, pr.ez];
+            if (pr.cls === 'Lightning') {
+              // Animated jagged ELF lightning arc using real Tribes zap01..06 bitmaps
+              const zTex = this._effectTex('zap', (timeSec * 14) % 1);
+              const segs = 6;
+              let prevPt = pA;
+              for (let s = 1; s <= segs; s++) {
+                const t = s / segs;
+                let nx = lerp(pA[0], pB[0], t), ny = lerp(pA[1], pB[1], t), nz = lerp(pA[2], pB[2], t);
+                if (s < segs) {
+                  const j = 0.65 * Math.sin(t * Math.PI);
+                  nx += Math.sin(timeSec * 41 + s * 7.3) * j;
+                  ny += Math.cos(timeSec * 37 + s * 5.1) * j;
+                  nz += Math.sin(timeSec * 47 + s * 9.7) * j;
+                }
+                const nextPt = [nx, ny, nz];
+                this._pushBeam(true, zTex, prevPt, nextPt, 0.34, cam.pos, [0.55, 0.85, 1.0, 0.95]);
+                this._pushBeam(true, this.gpu.radialTex, prevPt, nextPt, 0.14, cam.pos, [0.95, 0.98, 1.0, 0.95]);
+                prevPt = nextPt;
+              }
+            } else {
+              const isRep = pr.cls === 'RepairEffect';
+              const colOuter = isRep ? [0.25, 1.0, 0.60, 0.85] : [1.0, 0.22, 0.15, 0.90];
+              const colCore = isRep ? [0.85, 1.0, 0.90, 0.95] : [1.0, 0.85, 0.72, 0.95];
+              const bTex = this._effectTex('laserBeam', 0);
+              this._pushBeam(true, bTex, pA, pB, isRep ? 0.26 : 0.22, cam.pos, colOuter);
+              this._pushBeam(true, this.gpu.radialTex, pA, pB, 0.08, cam.pos, colCore);
+            }
+          } else {
+            const pk = (pr.shape || '').toLowerCase();
+            const pm = pk ? (this._shapes.get(pk) || this._shapes.get(pk + '.dts')) : null;
+            const isDisc = pr.cls === 'RocketDumb' || pr.cls === 'SeekingMissile';
+            const isNade = (pr.cls === 'Grenade' || pr.cls === 'Mine') && hypot3(pr.vx, pr.vy, pr.vz) > 0.5; // tumbles in flight only
+            const isMortar = pk.includes('mortar');
+            const isPlasma = pk.includes('plasma');
+            const vlen = hypot3(pr.vx, pr.vy, pr.vz);
+            const horiz = Math.hypot(pr.vx, pr.vy);
+            const yaw = horiz > 0.1 ? Math.atan2(-pr.vx, pr.vy) : 0;
+            const pitch = vlen > 0.1 ? Math.atan2(pr.vz, horiz) : 0;
+            if (pm) {
+              const rot = isNade
+                ? tribesEulerMat3(pr.age * 7.5, pr.age * 5.2, yaw)
+                : tribesEulerMat3(pitch, 0, yaw);
+              this._drawTexturedMesh(pm.batches, [pr.x, pr.y, pr.z], rot, '', [1, 1, 1],
+                pm.anim ? samplePose(pm.anim, 'ambient', pr.age) : null);
+            } else {
+              const glowCol = isDisc ? [0.42, 0.92, 1.0, 0.95] : isPlasma ? [1.0, 0.62, 0.22, 0.95] : [1.0, 0.90, 0.55, 0.92];
+              this._pushBillboard(true, this._effectTex('discGlow', 0), [pr.x, pr.y, pr.z], isDisc ? 0.6 : 0.32, basis, glowCol);
+            }
+            if (isDisc) {
+              this._pushBillboard(true, this._effectTex('discGlow', 0), [pr.x, pr.y, pr.z], 0.85, basis, [0.45, 0.92, 1.0, 0.75], timeSec * 9);
+              if (vlen > 1) {
+                const dir = mul([pr.vx, pr.vy, pr.vz], -1 / vlen);
+                const tailEnd = add([pr.x, pr.y, pr.z], mul(dir, Math.min(7.5, vlen * 0.085)));
+                this._pushBeam(true, this._effectTex('laserBeam', 0), [pr.x, pr.y, pr.z], tailEnd, 0.28, cam.pos, [0.35, 0.86, 1.0, 0.72]);
+                for (let k = 1; k <= 3; k++) {
+                  const pt = add([pr.x, pr.y, pr.z], mul(dir, k * 1.4));
+                  this._pushBillboard(false, this._effectTex('rsmoke', k / 4), pt, 0.35 + k * 0.14, basis, [0.78, 0.86, 0.92, 0.30 - k * 0.07], k * 1.3);
+                }
+              }
+            } else if (isNade) {
+              if (vlen > 0.5 && pr.cls === 'Grenade') { // launcher grenades smoke; hand grenades (MineData) do not
+                const dir = mul([pr.vx, pr.vy, pr.vz], -1 / vlen);
+                const steps = isMortar ? 6 : 4;
+                const spacing = isMortar ? 1.15 : 0.75;
+                for (let k = 1; k <= steps; k++) {
+                  const pt = add([pr.x, pr.y, pr.z], mul(dir, k * spacing));
+                  const f = k / (steps + 1);
+                  const sz = (isMortar ? 0.55 : 0.32) + f * (isMortar ? 1.25 : 0.65);
+                  const col = isMortar ? [0.72, 0.95, 0.62, 0.50 * (1 - f)] : [0.85, 0.85, 0.82, 0.42 * (1 - f)];
+                  this._pushBillboard(false, this._effectTex(isMortar ? 'smoke' : 'rsmoke', f), pt, sz, basis, col, k * 1.7 + pr.age * 2);
+                }
+              }
+            } else if (vlen > 1) {
+              const dir = mul([pr.vx, pr.vy, pr.vz], -1 / vlen);
+              const tailEnd = add([pr.x, pr.y, pr.z], mul(dir, Math.min(6.0, vlen * 0.035)));
+              const bCol = isPlasma ? [1.0, 0.58, 0.18, 0.92] : pk.includes('fusion') ? [0.55, 1.0, 0.42, 0.92] : [1.0, 0.92, 0.58, 0.88];
+              this._pushBeam(true, this._effectTex('laserBeam', 0), [pr.x, pr.y, pr.z], tailEnd, isPlasma ? 0.26 : 0.12, cam.pos, bCol);
+            }
+          }
+        }
+
+        // Real animated Tribes Explosions (flipbook bitmaps + expanding shockwave ring + flash core + rising smoke)
+        if (this.showProjectiles && scene.explosions && scene.explosions.length) {
+          const exps = scene.explosions;
+          // Binary search first explosion within 1.25s behind ms
+          let lo = 0, hi = exps.length;
+          const minMs = ms - 1250;
+          while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (exps[mid][0] < minMs) lo = mid + 1; else hi = mid;
+          }
+          const expConfigs = [
+            { seq: 'discExp',   dur: 0.62, rad: 6.2,  ring: true,  smoke: true,  col: [0.88, 0.96, 1.0], ringCol: [0.55, 0.90, 1.0] }, // 0 disc
+            { seq: 'mortarExp', dur: 1.05, rad: 12.5, ring: true,  smoke: true,  col: [0.95, 1.0, 0.82], ringCol: [0.65, 1.0, 0.52] }, // 1 mortar
+            { seq: 'fieryExp',  dur: 0.72, rad: 6.8,  ring: true,  smoke: true,  col: [1.0, 0.92, 0.75], ringCol: [1.0, 0.72, 0.35] }, // 2 grenade/fiery
+            { seq: 'blueExp',   dur: 0.60, rad: 5.8,  ring: true,  smoke: false, col: [0.75, 0.92, 1.0], ringCol: [0.45, 0.82, 1.0] }, // 3 blue
+            { seq: 'fusionExp', dur: 0.65, rad: 5.5,  ring: true,  smoke: false, col: [0.78, 1.0, 0.65], ringCol: [0.55, 1.0, 0.45] }, // 4 fusion
+            { seq: 'plasmaExp', dur: 0.55, rad: 5.2,  ring: false, smoke: true,  col: [1.0, 0.82, 0.52], ringCol: [1.0, 0.68, 0.25] }, // 5 plasma
+            { seq: 'energyExp', dur: 0.38, rad: 3.0,  ring: false, smoke: false, col: [0.85, 0.94, 1.0], ringCol: [0.6, 0.85, 1.0] },  // 6 energy/blaster
+            { seq: 'laserHit',  dur: 0.32, rad: 2.6,  ring: false, smoke: false, col: [1.0, 0.48, 0.35], ringCol: [1.0, 0.3, 0.2] },   // 7 laser hit
+            { seq: 'flashExp',  dur: 0.22, rad: 1.5,  ring: false, smoke: false, col: [1.0, 0.92, 0.65], ringCol: [1.0, 0.85, 0.5] }   // 8 bullet spark
+          ];
+          for (let i = lo; i < exps.length; i++) {
+            const ex = exps[i];
+            if (ex[0] > ms) break;
+            const kind = clamp(ex[4] | 0, 0, expConfigs.length - 1);
+            const cfg = expConfigs[kind];
+            const age = (ms - ex[0]) / 1000;
+            if (age < 0 || age > cfg.dur * 1.35) continue;
+            const scale = ex[5] || 1.0;
+            const pos = [ex[1], ex[2], ex[3]];
+            const spin = ((i * 1.618) % 1) * Math.PI * 2;
+            // 1. Rising soft Tribes smoke plume
+            if (cfg.smoke && age > 0.05) {
+              const st = clamp((age - 0.05) / (cfg.dur * 1.25), 0, 1);
+              const sRad = cfg.rad * scale * (0.35 + st * 0.95);
+              const sAlpha = Math.sin(st * Math.PI) * 0.45;
+              const sPos = [pos[0], pos[1], pos[2] + st * cfg.rad * 0.45];
+              this._pushBillboard(false, this._effectTex('smoke', st), sPos, sRad, basis, [0.72, 0.74, 0.76, sAlpha], spin + st * 0.6);
+            }
+            if (age <= cfg.dur) {
+              const t = age / cfg.dur;
+              const grow = 0.32 + Math.pow(t, 0.55) * 0.92;
+              const fade = t < 0.72 ? 1.0 : (1 - t) / 0.28;
+              // 2. Main Tribes animated flipbook fireball/shockwave billboard
+              const mainTex = this._effectTex(cfg.seq, t);
+              this._pushBillboard(true, mainTex, [pos[0], pos[1], pos[2] + cfg.rad * 0.12 * t], cfg.rad * scale * grow, basis, [cfg.col[0], cfg.col[1], cfg.col[2], fade], spin);
+              // 3. Expanding horizontal Tribes shockwave ring (shock.bmp)
+              if (cfg.ring && t < 0.75) {
+                const rt = t / 0.75;
+                const rRad = cfg.rad * scale * (0.35 + rt * 1.45);
+                this._pushHorizontalQuad(true, this._effectTex('shock', 0), [pos[0], pos[1], pos[2] + 0.25], rRad, [cfg.ringCol[0], cfg.ringCol[1], cfg.ringCol[2], (1 - rt) * 0.75], spin);
+              }
+              // 4. Hot white-gold flash core at detonation start
+              if (t < 0.28) {
+                const ft = t / 0.28;
+                this._pushBillboard(true, this._effectTex('flashExp', ft), pos, cfg.rad * scale * (0.45 + ft * 0.45), basis, [1.0, 0.96, 0.85, (1 - ft) * 0.95], -spin);
+              }
+            }
+          }
+        }
+
+        // Flush translucent glass canopies and additive thruster flames after all opaque geometry
+        this._flushTranslucent();
+
+        // Flush Tribes billboards, explosions, shockwaves, smoke puffs, and volumetric beams
+        this._flushFx(cam, basis, sx, sy, fogStart, fogEnd);
+
+        // 3. Untextured effects / fallback ground grid (only when no real terrain loaded)
+        const needFallbackGround = !this._terrainGpu;
+        if (needFallbackGround || dynTris.length || dynLines.length) {
+          gl.useProgram(colProg);
+          gl.uniform3fv(colU.uEye, cam.pos);
+          gl.uniform3fv(colU.uRight, basis.right);
+          gl.uniform3fv(colU.uUp, basis.up);
+          gl.uniform3fv(colU.uForward, basis.forward);
+          gl.uniform2f(colU.uScale, sx, sy);
+          gl.uniform1f(colU.uPointSize, 4 * dpr);
+          gl.uniform3fv(colU.uFogColor, hazeCol);
+          gl.uniform1f(colU.uFogStart, fogStart);
+          gl.uniform1f(colU.uFogEnd, fogEnd);
+          const bindCol = buf => {
+            gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+            gl.enableVertexAttribArray(colAttr[0]);
+            gl.vertexAttribPointer(colAttr[0], 3, gl.FLOAT, false, 24, 0);
+            gl.enableVertexAttribArray(colAttr[1]);
+            gl.vertexAttribPointer(colAttr[1], 3, gl.FLOAT, false, 24, 12);
+          };
+          if (needFallbackGround) {
+            if (this.gpu.fallbackTriCount) { bindCol(this.gpu.fallbackTriBuf); gl.drawArrays(gl.TRIANGLES, 0, this.gpu.fallbackTriCount); }
+            if (this.gpu.fallbackLineCount) { bindCol(this.gpu.fallbackLineBuf); gl.drawArrays(gl.LINES, 0, this.gpu.fallbackLineCount); }
+          }
+          if (dynTris.length) {
+            bindCol(this.gpu.dynTriBuf);
+            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(dynTris), gl.DYNAMIC_DRAW);
+            gl.drawArrays(gl.TRIANGLES, 0, dynTris.length / 6);
+          }
+          if (dynLines.length) {
+            bindCol(this.gpu.dynLineBuf);
+            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(dynLines), gl.DYNAMIC_DRAW);
+            gl.drawArrays(gl.LINES, 0, dynLines.length / 6);
+          }
+        }
+
+        // 4. First-person Tribes weapon viewmodel pass (depth-cleared so weapon never clips walls)
+        this._drawFirstPersonWeapon(cam, basis, sx, sy, sunDir, sunCol, ambCol, hazeCol, fogStart, fogEnd, hud, scene, timeSec);
+      }
+
+      // 5. 2D Tribes + OpenTribes HUD Overlay
+      const livePlayers = players.filter(p => !p.dead);
+      this._drawHudOverlay(hctx, cssW, cssH, demo, timeSec, ms, cam, basis, sx, sy, hud, livePlayers, scene, !!sizeOverride);
+    }
+
+    compositeTo(targetCanvas) {
+      const ctx = targetCanvas.getContext('2d');
+      ctx.clearRect(0, 0, targetCanvas.width, targetCanvas.height);
+      if (this.gpu) ctx.drawImage(this.glCanvas, 0, 0, targetCanvas.width, targetCanvas.height);
+      ctx.drawImage(this.hudCanvas, 0, 0, targetCanvas.width, targetCanvas.height);
+    }
+  }
+
+  global.ReplayRenderer3D = ReplayRenderer3D;
+  // Diagnostics (console / capture traces): the pose path the player draw uses.
+  ReplayRenderer3D.debug = { samplePlayer, playerSequence, samplePose, nodeMatrix, blendTransition };
+})(globalThis);

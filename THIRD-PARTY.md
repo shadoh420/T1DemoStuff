@@ -1,6 +1,6 @@
 # Third-party code
 
-The Wire folder contains the offline recording reader from ArenaPrototype / NetShift. The source revision is `5735b8a20`.
+The `Wire` and `Formats` folders contain the offline recording reader and Tribes resource/format decoders from ArenaPrototype / NetShift. The source revision is `5735b8a20`.
 
 The Huffman decoder uses the character frequency table and tree algorithm from GarageGames/Torque3D. The source file is `Engine/source/core/stream/bitStream.cpp`. The source revision is `c669fd4005890d68557103940883da555b295e97`.
 

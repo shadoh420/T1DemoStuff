@@ -9,6 +9,15 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
 
         void RegisterEvents()
         {
+            Event(1025, "SimMessage", r =>
+            {
+                ReadEventTarget(r);
+                if (r.Flag()) r.Int(1);
+                else if (r.Flag()) r.Int(4);
+                else if (r.Flag()) r.Int(8);
+                else if (r.Flag()) r.Int(16);
+                else r.UInt(32);
+            });
             Event(1032, "RemoteCall", r =>
             {
                 int argc = r.Int(5);
@@ -16,9 +25,31 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                 for (int i = 0; i < argc; i++) call[i] = r.String();
                 RemoteCallReceived?.Invoke(call);
             });
+            Event(1035, "SimAction", r => ReadEventTarget(r));
+            Event(1039, "SfxSound", r =>
+            {
+                ReadEventTarget(r);
+                r.Int(2);
+                string wav = r.String();
+                r.UInt(32);
+                if (r.Flag()) { r.UInt(24); r.UInt(24); r.UInt(24); }
+                if (!string.IsNullOrWhiteSpace(wav))
+                {
+                    var s = Sound("SfxSound", -1);
+                    s.Name = wav;
+                    SoundReceived?.Invoke(s);
+                }
+            });
+            Event(1059, "SoundSequence", r =>
+            {
+                ReadEventTarget(r);
+                r.UInt(32);
+                r.Int(6);
+                if (r.Flag()) for (int i = 0; i < 52; i++) r.Int(8);
+            });
             Event(1061, "SimPath", r =>
             {
-                if (r.Flag() || r.Flag()) r.Int(10); else r.UInt(32);
+                ReadEventTarget(r);
                 r.UInt(32);
                 if (r.Flag())
                 {
@@ -28,7 +59,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                     for (int i = 0; i < count * 12; i++) r.UInt(32);
                 }
             });
-            Event(1104, "MissionReset", r => { MissionResets++; GhostAlwaysDone = false; Objectives.Clear(); ObjectivesVersion++; Array.Clear(CommandTargets, 0, CommandTargets.Length); CommandTargetsVersion++; });
+            Event(1104, "MissionReset", r => { MissionResets++; GhostAlwaysDone = false; Objectives.Clear(); ObjectivesVersion++; Array.Clear(CommandTargets, 0, CommandTargets.Length); CommandTargetsVersion++; foreach (var t in Teams.Values) { t.Score = 0; t.ScoreText = ""; } });
             Event(1099, "PlayerAdd", r =>
             {
                 uint id = r.UInt(32);
@@ -42,13 +73,25 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                 RosterVersion++;
             });
             Event(1100, "PlayerRemove", r => { Players.Remove(PlayerSlot(r)); RosterVersion++; });
+            // A team's score is its text's column under the heading's "Score": Team::setScore's number is only the
+            // sort key (LT servers send a fixed 9 and 8). Without such a column, the number.
+            int? ScoreColumn(string text)
+            {
+                int col = Array.FindIndex(TeamScoreHeading.Split('\t'), h => h.Contains("Score", StringComparison.OrdinalIgnoreCase));
+                var cols = text.Split('\t');
+                return col > 0 && col < cols.Length && int.TryParse(cols[col], System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture, out int v) ? v : null;
+            }
             Event(1101, "DeltaScore", r =>
             {
                 bool team = r.Flag();
                 int id = team ? r.Int(TeamIdSize + 1) - 1 : PlayerSlot(r);
                 int score = (int)r.UInt(32);
                 string text = r.String();
-                if (team) { var t = Team(id); t.Score = score; t.ScoreText = text; }
+                Trace?.Invoke($"    team={team} id={id} value={score} text={text.Replace("\t", "\\t")}");
+                // Team -1 is setTeamScoreHeading's column heading, not a team.
+                if (team && id < 0) TeamScoreHeading = text;
+                else if (team && Teams.TryGetValue(id, out var t)) { t.Score = ScoreColumn(text) ?? score; t.ScoreText = text; }
                 else if (Players.TryGetValue(id, out var p)) { p.Score = score; p.ScoreText = text; }
                 else if (id == FirstPlayerId) ClientScoreHeading = text;
                 RosterVersion++;
@@ -82,6 +125,11 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                     r.Int(10); r.Int(10);
                 }
                 if (r.Flag() && r.Flag()) r.String();
+            });
+            Event(1110, "SelectCommander", r =>
+            {
+                PlayerSlot(r);
+                if (r.Flag()) PlayerSlot(r);
             });
             Event(1112, "DataBlock", r =>
             {
@@ -151,6 +199,11 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                 if (Players.TryGetValue(id, out var p)) p.Skin = skin;
                 RosterVersion++;
             });
+        }
+
+        static void ReadEventTarget(TribesBitReader r)
+        {
+            if (r.Flag() || r.Flag()) r.Int(10); else r.UInt(32);
         }
 
         static int PlayerSlot(TribesBitReader r) => r.Int(PlayerSlotBits) + FirstPlayerId;

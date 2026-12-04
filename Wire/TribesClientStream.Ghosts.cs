@@ -5,7 +5,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
     {
         void Ghost(int tag, string name, GhostReader read) => ghostClasses.Add(tag, (name, read));
 
-        const int GArmor = 3, GStaticShape = 4, GItem = 5, GMoveable = 7, GSensor = 8, GFlier = 10,
+        const int GArmor = 3, GStaticShape = 4, GItem = 5, GMoveable = 7, GSensor = 8, GVehicle = 9, GFlier = 10,
             GBullet = 14, GGrenade = 15, GRocket = 16, GLaser = 17, GTurret = 19, GMarker = 21, GMine = 23,
             GTargetLaser = 24, GSeekingMissile = 25, GLightning = 28, GRepairEffect = 29;
 
@@ -19,7 +19,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                 if (f.Flag("vis")) { TerrainVisibleDistance = AsFloat(f.I("visible")); TerrainHazeDistance = AsFloat(f.I("haze")); f.I("hazeMin"); f.I("hazeMax"); }
                 if (f.Flag("detail")) { f.I("perspective"); TerrainScreenSize = AsFloat(f.I("screenSize")); }
                 if (f.Flag("context")) { g.X = AsFloat(f.I("originX")); g.Y = AsFloat(f.I("originY")); f.Raw("context", 128); }
-                if (f.Flag("container")) { f.Raw("gravity", 96); f.I("drag"); TerrainContainerHeight = AsFloat(f.I("height")); }
+                if (f.Flag("container")) { (_, _, TerrainGravity) = f.Vec("gravity"); f.I("drag"); TerrainContainerHeight = AsFloat(f.I("height")); }
                 f.Flag("suspend");
                 if (f.Flag("crc")) f.I("crc");
             });
@@ -36,14 +36,18 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             });
             Ghost(522, "InteriorShape", InteriorShape);
             Ghost(523, "FearInteriorShape", InteriorShape);
+            Ghost(535, "Explosion", GameBase);
             Ghost(536, "Player", Player);
+            Ghost(539, "Marker", (f, g) => { GameBase(f, g); if (f.Flag("init")) DatFile(f, g, GMarker); if (f.Flag("xform")) { Pos(f, g); Rot(f, g); } });
             Ghost(542, "Mine", (f, g) => Item(f, g, GMine));
+            Ghost(543, "Trigger", (f, g) => { if (f.Flag("init")) f.Raw("init", 416); if (f.Flag("xform")) f.Raw("xform", 192); });
             Ghost(544, "Moveable", Moveable);
             Ghost(545, "StaticShape", StaticShape);
             Ghost(547, "Flier", (f, g) => Vehicle(f, g, GFlier));
             Ghost(553, "Sensor", (f, g) => { StaticBase(f, g); if (f.Flag("init")) DatFile(f, g, GSensor); });
             Ghost(514, "Turret", Turret);
             Ghost(554, "Item", (f, g) => Item(f, g, GItem));
+            Ghost(556, "Vehicle", (f, g) => Vehicle(f, g, GVehicle));
             Ghost(559, "Planet", Planet);
             Ghost(560, "Sky", Sky);
             Ghost(562, "StarField", (f, g) => { f.Flag("visible"); f.Flag("bottom"); f.Raw("colors", 3 * 96); f.Flag("front"); });
@@ -61,7 +65,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             controlReaders[536] = f =>
             {
                 var c = PlayerControl ??= new TribesPlayerControl();
-                f.U("ping", 2); c.Yaw = f.F("yaw");
+                c.Sensor = f.U("ping", 2); c.Yaw = f.F("yaw");
                 if (f.Flag("pos"))
                 {
                     (c.X, c.Y, c.Z) = f.Vec("pos");
@@ -73,9 +77,16 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             };
             controlReaders[547] = f =>
             {
-                f.U("ping", 2); f.Vec("rot"); f.Vec("desiredRot"); f.Vec("pos");
-                f.UF("speed", 16); f.UF("desired", 16); f.UF("energy", 16); f.U("damage", 6); f.U("fire", 2); f.U("sound", 2);
-                f.F("lift"); f.F("lateral"); f.Flag("landed");
+                var v = VehicleControl ??= new TribesVehicleControl();
+                v.Sensor = f.U("ping", 2);
+                (v.RotX, v.RotY, v.RotZ) = f.Vec("rot");
+                f.Vec("desiredRot");
+                (v.X, v.Y, v.Z) = f.Vec("pos");
+                v.HasPosition = true;
+                v.Speed = f.UF("speed", 16); f.UF("desired", 16); v.Energy = f.UF("energy", 16);
+                v.Damage = f.U("damage", 6) / 63f; f.U("fire", 2); f.U("sound", 2);
+                v.Lift = f.F("lift"); v.Lateral = f.F("lateral"); v.Landed = f.Flag("landed");
+                v.Version++;
             };
             controlReaders[514] = f => { f.F("rot"); f.F("elev"); f.U("fire", 2); f.Flag("sound"); f.U("state", 4); f.F("energy"); };
             controlReaders[561] = f =>
@@ -97,7 +108,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
         static float AsFloat(int bits) => System.BitConverter.Int32BitsToSingle(bits);
         const float TwoPi = (float)(2 * System.Math.PI);
 
-        public float TerrainVisibleDistance = 600f, TerrainHazeDistance = 0f, TerrainScreenSize = 120f, TerrainContainerHeight = 10000f;
+        public float TerrainVisibleDistance = 600f, TerrainHazeDistance = 0f, TerrainScreenSize = 120f, TerrainContainerHeight = 10000f, TerrainGravity = float.NaN;
 
         void Pos(Fields f, TribesGhost g, string n = "pos")
         {
@@ -127,7 +138,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             if (!f.Flag("base")) return;
             g.Team = f.U("team", 4);
             if (f.Flag("ctrl")) g.ControlClient = f.U("ctrlClient", 7);
-            if (f.Flag("owner")) f.U("ownerClient", 7);
+            if (f.Flag("owner")) g.OwnerClient = f.U("ownerClient", 7);
         }
 
         void ShapeBase(Fields f, TribesGhost g)
@@ -178,7 +189,9 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             }
             if (f.Flag("rot")) g.SetRotation(0, 0, f.UF("z", 8) * TwoPi);
             if (f.Flag("pos")) Pos(f, g);
-            if (!f.Flag("atRest") && f.Flag("vel")) f.Vec("vel");
+            g.AtRest = f.Flag("atRest");
+            if (g.AtRest) g.VX = g.VY = g.VZ = 0;
+            else if (f.Flag("vel")) (g.VX, g.VY, g.VZ) = f.Vec("vel");
         }
 
         void Turret(Fields f, TribesGhost g)
@@ -228,7 +241,11 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             var p = g.Player ??= new TribesPlayerState();
             ShapeBase(f, g);
             if (f.Flag("dat")) { DatFile(f, g, GArmor); f.Flag("ai"); }
-            if (f.Flag("mountMask") && f.Flag("mounted")) { f.U("mount", 10); f.U("point", 5); }
+            if (f.Flag("mountMask"))
+            {
+                if (f.Flag("mounted")) { p.MountGhost = f.U("mount", 10); p.MountPoint = f.U("point", 5); }
+                else { p.MountGhost = -1; p.MountPoint = -1; }
+            }
             if (f.Flag("life"))
             {
                 p.Dead = f.Flag("dead");
@@ -271,6 +288,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                     }
                 p.ImageVersion++;
             }
+            if (VersionMinor >= 2) f.U("v12", 3);
         }
 
         void InteriorShape(Fields f, TribesGhost g)
@@ -282,12 +300,17 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                 int checks = f.I("checks");
                 for (int i = 0; i < checks; i++) f.I("check");
                 int lights = f.I("lights");
+                g.LightCount = lights;
                 for (int i = 0; i < lights; i++) f.Raw("light", 128);
                 f.Flag("noCollision");
                 return;
             }
             if (f.Flag("xform")) { Pos(f, g); Rot(f, g); }
-            if (f.Flag("lights")) throw new TribesDecodeException("interior light update needs the light count", f.R.Position);
+            if (f.Flag("lights"))
+            {
+                if (g.LightCount < 0) throw new TribesDecodeException("interior light update needs the light count", f.R.Position);
+                f.Raw("lights", g.LightCount);
+            }
             if (f.Flag("edit")) f.Flag("force");
         }
 
@@ -311,6 +334,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
 
         void Projectile(Fields f, TribesGhost g, int group)
         {
+            if (VersionMinor >= 2 && g.Updates == 0 && f.Flag("v12p")) f.U("v12p", 5);
             GameBase(f, g);
             var p = g.Projectile ??= new TribesProjectileState();
             if (!f.Flag("noExplosion") && f.Flag("explode")) Explosion(f, group, g, p);
@@ -327,6 +351,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                         var (dx, dy, dz) = Normal(f, 20);
                         float speed = f.U("speed", 14) / 16f;
                         p.VX = dx * speed; p.VY = dy * speed; p.VZ = dz * speed;
+                        if (VersionMinor >= 2) f.Raw("v12b", 38);
                         break;
                     }
                     case GGrenade: case GRocket: case GSeekingMissile: Pos(f, g); (p.VX, p.VY, p.VZ) = f.Vec("vel"); break;
@@ -351,6 +376,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             {
                 case GGrenade:
                     if (f.Flag("pos")) Pos(f, g);
+                    // Full velocity at bounces and rest (zero); in flight only its 9-bit direction.
                     if (f.Flag("vel")) (p.VX, p.VY, p.VZ) = f.Vec("vel"); else Normal(f, 9);
                     if (f.Flag("sound")) f.U("sound", 4);
                     p.Version++;
@@ -375,13 +401,15 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             switch (group)
             {
                 case GBullet:
-                    p.ExplodeMs = f.U("ms", 15); (p.NX, p.NY, p.NZ) = Normal(f, 6); f.U("explosion", GroupBits(GExplosion));
+                    p.ExplodeMs = f.U("ms", 15); (p.NX, p.NY, p.NZ) = Normal(f, 6);
+                    p.ExplosionBlock = f.U("explosion", GroupBits(GExplosion));
                     p.Exploded = true;
                     break;
                 case GRocket: case GSeekingMissile:
                     if (!f.Flag("here"))
                     {
-                        (p.EX, p.EY, p.EZ) = f.Vec("pos"); (p.NX, p.NY, p.NZ) = Normal(f, 5); f.U("explosion", GroupBits(GExplosion));
+                        (p.EX, p.EY, p.EZ) = f.Vec("pos"); (p.NX, p.NY, p.NZ) = Normal(f, 5);
+                        p.ExplosionBlock = f.U("explosion", GroupBits(GExplosion));
                         p.HasExplodePosition = true;
                     }
                     else p.ExplodedHere = true;

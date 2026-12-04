@@ -1,13 +1,51 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
+using System.Text.Json;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 
 if (args.Length == 2 && args[0] == "--index")
 {
-    Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(DemoIndex.Read(File.ReadAllBytes(args[1]))));
+    Console.WriteLine(JsonSerializer.Serialize(DemoIndex.Read(File.ReadAllBytes(args[1]))));
+    return;
+}
+if (args.Length == 3 && args[0] == "--stats")
+{
+    File.WriteAllText(args[2], DemoIndex.Read(File.ReadAllBytes(args[1])).Info.StatsHtml);
+    return;
+}
+if (args.Length >= 2 && args[0] == "--trace")
+{
+    var rec = ArenaPrototype.MapCompatibility.Tribes.Wire.TribesRecording.Parse(File.ReadAllBytes(args[1]));
+    int dumpFrom = args.Length >= 4 ? int.Parse(args[2]) : -1;
+    int dumpTo = args.Length >= 4 ? int.Parse(args[3]) : -1;
+    Console.WriteLine($"Version={rec.VersionMajor}.{rec.VersionMinor} Packets={rec.Packets.Count} Moves={rec.Moves.Count}");
+    var stream = new ArenaPrototype.MapCompatibility.Tribes.Wire.TribesClientStream((int)rec.VersionMinor);
+    var lines = new List<string>();
+    stream.Trace = line => lines.Add(line);
+    for (int i = 0; i < rec.Packets.Count; i++)
+    {
+        lines.Clear();
+        try
+        {
+            stream.ReadPacket(rec.Packets[i].Data);
+            if (i >= dumpFrom && i <= dumpTo)
+            {
+                Console.WriteLine($"PKT {i} t={rec.Packets[i].TimeMs}ms len={rec.Packets[i].Data.Length * 8}b");
+                foreach (var l in lines) Console.WriteLine("  " + l);
+            }
+        }
+        catch (Exception e)
+        {
+            Console.WriteLine($"FAIL pkt={i} t={rec.Packets[i].TimeMs}ms len={rec.Packets[i].Data.Length} ({rec.Packets[i].Data.Length * 8} bits): {e.Message}");
+            foreach (var l in lines.TakeLast(15)) Console.WriteLine("  " + l);
+            return;
+        }
+    }
+    Console.WriteLine("ALL OK");
     return;
 }
 string Option(string name) => args.SkipWhile(a => a != name).Skip(1).FirstOrDefault();
@@ -29,13 +67,26 @@ if (ffmpeg == "ffmpeg" && OperatingSystem.IsWindows())
     string shotcut = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Shotcut", "ffmpeg.exe");
     if (File.Exists(shotcut)) ffmpeg = shotcut;
 }
+string ffprobe = ResolveFfprobe(ffmpeg);
+var assets = new TribesGameFiles(game);
+if (string.IsNullOrEmpty(game) && assets.HasAssets && File.Exists(Path.Combine(assets.TribesRoot, "Tribes.exe")))
+    game = assets.TribesRoot;
+
 var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = Array.Empty<string>(), WebRootPath = Path.Combine(AppContext.BaseDirectory, "wwwroot") });
+builder.Logging.SetMinimumLevel(LogLevel.Warning);
 builder.WebHost.ConfigureKestrel(k => {
     k.Listen(IPAddress.Loopback, 0);
     k.Limits.MaxRequestBodySize = null;
 });
 var app = builder.Build();
 var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+var renders = new ConcurrentDictionary<string, RenderJob>();
+
+app.Lifetime.ApplicationStopping.Register(() => {
+    foreach (var id in renders.Keys.ToList())
+        if (renders.TryRemove(id, out var job)) job.Cleanup();
+});
+
 app.Use(async (ctx, next) => {
     if (ctx.Request.Host.Host != "127.0.0.1") { ctx.Response.StatusCode = 403; return; }
     if (ctx.Request.Path.StartsWithSegments("/api") && ctx.Request.Headers["X-Studio-Key"] != token)
@@ -91,23 +142,251 @@ app.MapPost("/api/{operation:regex(^(export|finalize)$)}", async (HttpContext ct
             "-t", (end - start).ToString("R", CultureInfo.InvariantCulture), "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac" };
         foreach (var arg in encoding) info.ArgumentList.Add(arg);
+        if (!finalize && format == "mp4") { info.ArgumentList.Add("-movflags"); info.ArgumentList.Add("+faststart"); }
         info.ArgumentList.Add(output);
         using var process = Process.Start(info);
         using var stop = cancel.Register(() => { try { process.Kill(true); } catch (InvalidOperationException) {} });
         var error = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync(cancel);
         if (process.ExitCode != 0) throw new InvalidDataException("FFmpeg could not export the clip. " + await error);
+        if (!finalize) await ValidateOutputAsync(ffprobe, output, cancel);
         ctx.Response.ContentType = finalize ? "video/webm" : format == "mp4" ? "video/mp4" : "video/x-matroska";
         ctx.Response.ContentLength = new FileInfo(output).Length;
         await ctx.Response.SendFileAsync(output, cancel);
     }
     finally { folder.Delete(true); }
 });
+
+app.MapPost("/api/render/start", async (HttpRequest req) => {
+    if (renders.Count >= 2) throw new InvalidOperationException("Another export is already running.");
+    string format = req.Query["format"].ToString().ToLowerInvariant();
+    if (format != "mp4" && format != "mkv") throw new InvalidDataException("Select MP4 or MKV.");
+    int fps = 30;
+    if (req.Query.ContainsKey("fps") && (!int.TryParse(req.Query["fps"], NumberStyles.Integer, CultureInfo.InvariantCulture, out fps) || fps < 15 || fps > 60))
+        throw new InvalidDataException("Frame rate must be between 15 and 60.");
+    var folder = Directory.CreateTempSubdirectory("t1-render-");
+    string output = Path.Combine(folder.FullName, "clip." + format);
+    string audioWav = Path.Combine(folder.FullName, "audio.wav");
+    bool hasAudio = false;
+    try
+    {
+        if (req.ContentLength > 0 || req.ContentType?.Contains("json", StringComparison.OrdinalIgnoreCase) == true)
+        {
+            using var doc = await JsonDocument.ParseAsync(req.Body, cancellationToken: req.HttpContext.RequestAborted);
+            var root = doc.RootElement;
+            double duration = root.TryGetProperty("duration", out var dEl) && dEl.TryGetDouble(out var dv) ? dv : 0;
+            if (duration > 0 && root.TryGetProperty("audioCues", out var cEl) && cEl.ValueKind == JsonValueKind.Array)
+            {
+                var cues = new List<AudioCueMix>();
+                foreach (var item in cEl.EnumerateArray())
+                {
+                    if (cues.Count >= 4000) break;
+                    double t = item.TryGetProperty("t", out var tv) && tv.TryGetDouble(out var td) ? td : -1;
+                    string file = item.TryGetProperty("file", out var fv) ? fv.GetString() : null;
+                    float gain = item.TryGetProperty("gain", out var gv) && gv.TryGetSingle(out var gf) ? gf : 0.8f;
+                    float pan = item.TryGetProperty("pan", out var pv) && pv.TryGetSingle(out var pf) ? pf : 0f;
+                    if (!string.IsNullOrEmpty(file)) cues.Add(new AudioCueMix(t, file, gain, pan));
+                }
+                if (cues.Count > 0)
+                    hasAudio = await assets.BuildExportAudioWavAsync(ffmpeg, audioWav, duration, cues, req.HttpContext.RequestAborted);
+            }
+        }
+    }
+    catch { hasAudio = false; }
+
+    var info = new ProcessStartInfo(ffmpeg)
+    {
+        UseShellExecute = false,
+        CreateNoWindow = true,
+        RedirectStandardInput = true,
+        RedirectStandardError = true
+    };
+    foreach (var arg in new[] {
+        "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,pipe",
+        "-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", fps.ToString(CultureInfo.InvariantCulture),
+        "-i", "pipe:0"
+    }) info.ArgumentList.Add(arg);
+    if (hasAudio) { info.ArgumentList.Add("-i"); info.ArgumentList.Add(audioWav); }
+    foreach (var arg in new[] {
+        "-map", "0:v:0"
+    }) info.ArgumentList.Add(arg);
+    if (hasAudio) { info.ArgumentList.Add("-map"); info.ArgumentList.Add("1:a:0"); }
+    foreach (var arg in new[] {
+        "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "19", "-pix_fmt", "yuv420p"
+    }) info.ArgumentList.Add(arg);
+    if (hasAudio)
+    {
+        info.ArgumentList.Add("-c:a"); info.ArgumentList.Add("aac");
+        info.ArgumentList.Add("-b:a"); info.ArgumentList.Add("192k");
+        info.ArgumentList.Add("-shortest");
+    }
+    if (format == "mp4") { info.ArgumentList.Add("-movflags"); info.ArgumentList.Add("+faststart"); }
+    info.ArgumentList.Add(output);
+    Process process;
+    try { process = Process.Start(info) ?? throw new InvalidOperationException("Could not start FFmpeg."); }
+    catch { folder.Delete(true); throw; }
+    string id = Convert.ToHexString(RandomNumberGenerator.GetBytes(12));
+    var job = new RenderJob(process, folder, output, format, process.StandardError.ReadToEndAsync());
+    renders[id] = job;
+    return Results.Json(new { id, hasAudio });
+});
+
+app.MapPost("/api/render/{id}/frames", async (HttpContext ctx, string id) => {
+    if (!renders.TryGetValue(id, out var job)) throw new InvalidDataException("Render session not found.");
+    const long maxBatch = 64L * 1024 * 1024;
+    if (ctx.Request.ContentLength > maxBatch) throw new BadHttpRequestException("Frame batch too large.", 413);
+    await job.Lock.WaitAsync(ctx.RequestAborted);
+    try
+    {
+        if (job.Process.HasExited) throw new InvalidDataException("FFmpeg stopped early. " + await job.StdErr);
+        byte[] buffer = new byte[65536];
+        long total = 0;
+        int n;
+        var stdin = job.Process.StandardInput.BaseStream;
+        while ((n = await ctx.Request.Body.ReadAsync(buffer, ctx.RequestAborted)) > 0)
+        {
+            total += n;
+            if (total > maxBatch) throw new BadHttpRequestException("Frame batch too large.", 413);
+            await stdin.WriteAsync(buffer.AsMemory(0, n), ctx.RequestAborted);
+        }
+        await stdin.FlushAsync(ctx.RequestAborted);
+    }
+    catch
+    {
+        if (renders.TryRemove(id, out var dead)) dead.Cleanup();
+        throw;
+    }
+    finally { job.Lock.Release(); }
+    return Results.Ok();
+});
+
+app.MapPost("/api/render/{id}/finish", async (HttpContext ctx, string id) => {
+    if (!renders.TryRemove(id, out var job)) throw new InvalidDataException("Render session not found.");
+    var cancel = ctx.RequestAborted;
+    try
+    {
+        await job.Lock.WaitAsync(cancel);
+        try { job.Process.StandardInput.Close(); }
+        finally { job.Lock.Release(); }
+        using var stop = cancel.Register(() => { try { job.Process.Kill(true); } catch (InvalidOperationException) {} });
+        await job.Process.WaitForExitAsync(cancel);
+        if (job.Process.ExitCode != 0) throw new InvalidDataException("FFmpeg could not encode the clip. " + await job.StdErr);
+        await ValidateOutputAsync(ffprobe, job.Output, cancel);
+        ctx.Response.ContentType = job.Format == "mp4" ? "video/mp4" : "video/x-matroska";
+        ctx.Response.ContentLength = new FileInfo(job.Output).Length;
+        await ctx.Response.SendFileAsync(job.Output, cancel);
+    }
+    finally { job.Cleanup(); }
+});
+
+app.MapPost("/api/render/{id}/cancel", (string id) => {
+    if (renders.TryRemove(id, out var job)) job.Cleanup();
+    return Results.Ok();
+});
+
+app.MapGet("/api/assets/status", () => Results.Json(new { hasAssets = assets.HasAssets, tribesRoot = assets.TribesRoot ?? "" }));
+app.MapPost("/api/assets/tribes-root", async (HttpRequest req) => {
+    using var doc = await JsonDocument.ParseAsync(req.Body, cancellationToken: req.HttpContext.RequestAborted);
+    string path = doc.RootElement.TryGetProperty("path", out var p) ? p.GetString() : "";
+    assets.SetTribesRoot(path);
+    if (File.Exists(Path.Combine(assets.TribesRoot, "Tribes.exe"))) game = assets.TribesRoot;
+    return Results.Json(new { hasAssets = assets.HasAssets, tribesRoot = assets.TribesRoot ?? "" });
+});
+app.MapPost("/api/assets/session", async (HttpRequest req) => {
+    if (!assets.HasAssets) return Results.Json(new { hasAssets = false, sessionKey = "", tribesRoot = "" });
+    using var doc = await JsonDocument.ParseAsync(req.Body, cancellationToken: req.HttpContext.RequestAborted);
+    var root = doc.RootElement;
+    var vols = new List<string>();
+    if (root.TryGetProperty("volumes", out var va) && va.ValueKind == JsonValueKind.Array)
+        foreach (var el in va.EnumerateArray())
+            if (el.ValueKind == JsonValueKind.String) vols.Add(el.GetString());
+    string pal = root.TryGetProperty("palette", out var pe) && pe.ValueKind == JsonValueKind.String ? pe.GetString() : "";
+    string ted = root.TryGetProperty("ted", out var te) && te.ValueKind == JsonValueKind.String ? te.GetString() : "";
+    string sessionKey = assets.EnsureSession(vols, pal, ted);
+    return Results.Json(new { hasAssets = true, sessionKey, tribesRoot = assets.TribesRoot ?? "", effects = assets.GetEffectManifest(sessionKey), hudSprites = assets.GetHudSpriteManifest(sessionKey), hudFonts = assets.GetHudFonts(sessionKey), guiPalette = assets.GetGuiPalette(sessionKey) });
+});
+app.MapGet("/api/assets/terrain", (HttpRequest req) => {
+    string s = req.Query["session"].ToString();
+    string ted = req.Query["ted"].ToString();
+    float ox = float.TryParse(req.Query["ox"], NumberStyles.Float, CultureInfo.InvariantCulture, out var vx) ? vx : 0f;
+    float oy = float.TryParse(req.Query["oy"], NumberStyles.Float, CultureInfo.InvariantCulture, out var vy) ? vy : 0f;
+    return Results.Bytes(assets.BuildTerrainBinary(s, ted, ox, oy), "application/octet-stream");
+});
+app.MapGet("/api/assets/interior", (HttpRequest req) => {
+    string s = req.Query["session"].ToString();
+    string path = req.Query["path"].ToString();
+    return Results.Bytes(assets.BuildInteriorBinary(s, path), "application/octet-stream");
+});
+app.MapGet("/api/assets/shape", (HttpRequest req) => {
+    string s = req.Query["session"].ToString();
+    string path = req.Query["path"].ToString();
+    return Results.Bytes(assets.BuildShapeBinary(s, path), "application/octet-stream");
+});
+app.MapGet("/api/assets/texture", (HttpRequest req) => {
+    string s = req.Query["session"].ToString();
+    string path = req.Query["path"].ToString();
+    string skin = req.Query["skin"].ToString();
+    return Results.Bytes(assets.BuildTexturePng(s, path, skin), "image/png");
+});
+app.MapGet("/api/assets/audio", (HttpRequest req) => {
+    string name = req.Query["name"].ToString();
+    if (!assets.TryReadAudioFile(name, out var bytes, out var mime)) return Results.NotFound();
+    return Results.Bytes(bytes, mime);
+});
+
 await app.StartAsync();
 var url = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>().Addresses.Single() + "/#" + token;
 Console.WriteLine("Open Demo Studio: " + url);
 if (!args.Contains("--no-browser")) Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
 await app.WaitForShutdownAsync();
+
+static string ResolveFfprobe(string ffmpegPath)
+{
+    string env = Environment.GetEnvironmentVariable("FFPROBE_PATH");
+    if (!string.IsNullOrWhiteSpace(env) && File.Exists(env)) return env;
+    string name = OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe";
+    string dir = Path.GetDirectoryName(ffmpegPath);
+    if (!string.IsNullOrEmpty(dir))
+    {
+        string sibling = Path.Combine(dir, name);
+        if (File.Exists(sibling)) return sibling;
+    }
+    if (OperatingSystem.IsWindows())
+    {
+        string shotcut = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Shotcut", "ffprobe.exe");
+        if (File.Exists(shotcut)) return shotcut;
+    }
+    return null;
+}
+
+static async Task ValidateOutputAsync(string ffprobePath, string outputPath, CancellationToken cancel)
+{
+    if (string.IsNullOrEmpty(ffprobePath) || !File.Exists(ffprobePath)) return;
+    var info = new ProcessStartInfo(ffprobePath)
+    {
+        UseShellExecute = false,
+        CreateNoWindow = true,
+        RedirectStandardOutput = true,
+        RedirectStandardError = true
+    };
+    foreach (var arg in new[] { "-v", "error", "-show_entries", "stream=codec_type:format=duration", "-of", "json", outputPath })
+        info.ArgumentList.Add(arg);
+    using var p = Process.Start(info);
+    if (p == null) return;
+    var stdoutTask = p.StandardOutput.ReadToEndAsync();
+    var stderrTask = p.StandardError.ReadToEndAsync();
+    await p.WaitForExitAsync(cancel);
+    if (p.ExitCode != 0) throw new InvalidDataException("Exported video failed verification. " + await stderrTask);
+    using var doc = JsonDocument.Parse(await stdoutTask);
+    bool hasVideo = doc.RootElement.TryGetProperty("streams", out var streams) &&
+        streams.EnumerateArray().Any(s => s.TryGetProperty("codec_type", out var ct) && ct.GetString() == "video");
+    double dur = doc.RootElement.TryGetProperty("format", out var fmt) &&
+        fmt.TryGetProperty("duration", out var d) &&
+        double.TryParse(d.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) ? parsed : 0;
+    if (!hasVideo || !double.IsFinite(dur) || dur <= 0)
+        throw new InvalidDataException("Exported file has no valid video stream.");
+}
 
 static async Task<byte[]> RecordingBody(HttpRequest req)
 {
@@ -122,4 +401,31 @@ static async Task<byte[]> RecordingBody(HttpRequest req)
         data.Write(block, 0, n);
     }
     return data.ToArray();
+}
+
+sealed class RenderJob
+{
+    public Process Process { get; }
+    public DirectoryInfo Folder { get; }
+    public string Output { get; }
+    public string Format { get; }
+    public Task<string> StdErr { get; }
+    public SemaphoreSlim Lock { get; } = new(1, 1);
+
+    public RenderJob(Process process, DirectoryInfo folder, string output, string format, Task<string> stdErr)
+    {
+        Process = process;
+        Folder = folder;
+        Output = output;
+        Format = format;
+        StdErr = stdErr;
+    }
+
+    public void Cleanup()
+    {
+        try { if (!Process.HasExited) Process.Kill(true); } catch { }
+        try { Process.Dispose(); } catch { }
+        try { Lock.Dispose(); } catch { }
+        try { if (Folder.Exists) Folder.Delete(true); } catch { }
+    }
 }

@@ -76,7 +76,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             return result;
         }
 
-        public string String() => TribesHuffman.Read(this);
+        public string String(bool allowCrcTag = false) => TribesHuffman.Read(this, allowCrcTag);
 
         public bool PadIsZero()
         {
@@ -238,7 +238,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             Assign(one[index], code | (1u << depth), depth + 1);
         }
 
-        public static string Read(TribesBitReader r)
+        public static string Read(TribesBitReader r, bool allowCrcTag = false)
         {
             bool compressed = r.Flag();
             int length = r.Int(8);
@@ -254,7 +254,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                 while (index >= 0) index = r.Flag() ? one[index] : zero[index];
                 chars[i] = (char)(-(index + 1));
             }
-            if (length > 0 && chars[0] > 127)
+            if (allowCrcTag && length > 0 && chars[0] > 127)
             {
                 r.UInt(32);
                 return new string(chars, 1, length - 1);
