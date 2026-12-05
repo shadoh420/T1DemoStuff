@@ -79,6 +79,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
         public int LastPack = -2;
         public int LastVersion = -1;
         public bool HasSample;
+        public bool Carrying;
     }
 
     sealed class PlayerAudioTrack
@@ -596,6 +597,11 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
             int weapon = WeaponShapeId(g);
             int pack = PackShapeId(g);
             if (g.Player.Images[2].Type >= 0) flags |= 64; // bit 6 = carrying flag
+            if (tr.Carrying != ((flags & 64) != 0))
+            {
+                tr.Carrying = !tr.Carrying;
+                if (!tr.Actor.Name.StartsWith("Player ")) info.OnCarry(time, tr.Actor.Name, tr.Carrying);
+            }
             bool changed = !tr.HasSample || flags != tr.LastFlags || weapon != tr.LastWeapon || pack != tr.LastPack ||
                 Math.Abs(x - tr.LastX) + Math.Abs(y - tr.LastY) + Math.Abs(z - tr.LastZ) > 0.05f ||
                 Math.Abs(yaw - tr.LastYaw) > 0.015f || Math.Abs(pitch - tr.LastPitch) > 0.015f;

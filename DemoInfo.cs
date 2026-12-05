@@ -91,7 +91,8 @@ sealed class DemoInfo
 // grab, pickup, drop, cap, assist, return (Detail "standoff"), flagreset, objective, round, duel (Player won, Other
 // lost, Detail the mod's bracketed time and stats if any), score (Other is the
 // score; Detail "server" when the server sent it, else counted from captures). Flag events name the flag's team,
-// or for Find and Retrieve the flag in Detail.
+// or for Find and Retrieve the flag in Detail. carry: a span of the 3D flag-carrier bit, at its start, Detail the ms
+// held; in a match with no take messages these spans are the grabs and pickups, which then have Detail "3d".
 record FactEvent(uint Ms, int? Match, string Type, string Player = null, string Other = null, int? Team = null, string Detail = null, int? Client = null);
 // A server message (types 0 and 1) as received, sender slot and ~w sound suffix included: lets stats be rebuilt
 // when the wording rules improve, without the recording.
@@ -250,6 +251,7 @@ sealed class DemoInfoBuilder
         foreach (var (name, team) in carry) { var s = Stat(name); s.Present = true; s.SpanTeam = team; s.SpanStart = ms; }
         _flags.Clear();
         _objFlags.Clear();
+        _carrying.Clear(); _carries.Clear(); _flagInField = _hadTake = false;
         _teamScore.Clear();
         _hadServerScore = false;
     }
@@ -262,6 +264,17 @@ sealed class DemoInfoBuilder
         _flags.Clear();
         foreach (var f in _objFlags.Values) if (f.Carrier != null) Stat(f.Carrier).FlagMs += ms - f.Since;
         _objFlags.Clear();
+        foreach (var name in _carrying.Keys.ToList()) OnCarry(ms, name, false);
+        // No take messages this match (Team Rabbit announces none): the sheet's grabs, pickups and flag time come from
+        // the carry bit instead.
+        if (!_hadTake)
+            foreach (var c in _carries)
+            {
+                var s = Stat(c.Name);
+                if (c.Pickup) s.Pickups++; else s.Grabs++;
+                s.FlagMs += c.Held;
+                Fact(c.Start, c.Pickup ? "pickup" : "grab", c.Name, detail: "3d");
+            }
         _match.EndMs = ms;
         // Team scores as the timeline has them (score packets, and captures since a stale 1.11 one), when the server
         // sent any during this match, unless it announced them in messages (team deathmatch).
@@ -468,6 +481,23 @@ sealed class DemoInfoBuilder
         if (team >= 0 && _match != null) _match.Caps[Key(team)] = (_match.Caps.TryGetValue(Key(team), out int n) ? n : 0) + 1;
     }
 
+    // The 3D carry bit (a player ghost's flag image), by name: who holds a flag since when, and this match's spans.
+    // A carry starting while a dropped flag lies in the field is a pickup.
+    // ponytail: one flag in the field at most; a mode with two flags and no take messages would need per-flag tracking.
+    readonly Dictionary<string, (uint Since, bool Pickup)> _carrying = new(StringComparer.Ordinal);
+    readonly List<(uint Start, string Name, uint Held, bool Pickup)> _carries = new();
+    bool _flagInField, _hadTake;
+    public void OnCarry(uint ms, string name, bool carrying)
+    {
+        if (carrying) _carrying.TryAdd(name, (ms, _flagInField));
+        else if (_carrying.Remove(name, out var c))
+        {
+            _carries.Add((c.Since, name, ms - c.Since, c.Pickup));
+            Fact(c.Since, "carry", name, detail: (ms - c.Since).ToString(CultureInfo.InvariantCulture));
+            _flagInField = true;
+        }
+    }
+
     void FlagMessage(uint ms, string text, int msgType)
     {
         Match m;
@@ -478,6 +508,7 @@ sealed class DemoInfoBuilder
         {
             int team = TeamByName(m.Groups[2].Value); if (team < 0) return;
             string who = Who(m.Groups[1].Value); var f = F(team);
+            _hadTake = true;
             if (f.State == 2) Stat(who).Pickups++; else { Stat(who).Grabs++; f.Run = new List<string>(); }
             Fact(ms, f.State == 2 ? "pickup" : "grab", who, team: team);
             f.Run.Add(who);
@@ -545,6 +576,7 @@ sealed class DemoInfoBuilder
         {
             string who = Who(m.Groups[1].Value), flag = m.Groups[2].Value;
             bool pickup = _objFlags.TryGetValue(flag, out var f) && f.Dropped;
+            _hadTake = true;
             if (pickup) Stat(who).Pickups++; else Stat(who).Grabs++;
             Fact(ms, pickup ? "pickup" : "grab", who, detail: flag);
             _objFlags[flag] = (false, who, ms);
@@ -572,6 +604,14 @@ sealed class DemoInfoBuilder
         if (text.Contains("returned to its initial position", StringComparison.Ordinal) || text.Contains("a flag stand in time", StringComparison.Ordinal))
         {
             foreach (var flag in _objFlags.Keys.Where(f => text.Contains(f, StringComparison.Ordinal)).ToList()) { EndCarry(flag); _objFlags.Remove(flag); Fact(ms, "flagreset", detail: flag); }
+            return true;
+        }
+        // Rabbit and Team Rabbit's single flag, and the second line of "The flag was dropped outside the mission area" (flag.cs).
+        if (text.StartsWith("The flag was returned to base", StringComparison.Ordinal) || text.StartsWith("and was returned to base", StringComparison.Ordinal))
+        {
+            foreach (var flag in _objFlags.Keys) EndCarry(flag);
+            _objFlags.Clear(); _flagInField = false;
+            Fact(ms, "flagreset");
             return true;
         }
         return false;

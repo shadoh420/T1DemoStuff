@@ -53,7 +53,19 @@ def message_packet(arguments):
     return w.to_bytes()
 
 
-def scene_and_wire_packets():
+def write_flag_image(w, image_type, initial):
+    # images block with only image 2 (the flag slot) sent; Type is written as type + 1
+    w.flag(True)
+    for i in range(8):
+        w.flag(i == 2)
+        if i == 2:
+            w.u(image_type + 1, 8); w.flag(False); w.flag(False); w.flag(False); w.u(0, 3)  # type, team, trigger, ammo, fire
+            if initial:
+                w.flag(False)  # firing
+
+
+def scene_and_wire_packets(flag_images=None):
+    # flag_images: (first, second) image 2 type for the Player ghost in each packet, -1 for none
     packets = []
 
     # Packet 1: PlayerAdd (1099), SimMessage (1025), SelectCommander (1110),
@@ -126,7 +138,10 @@ def scene_and_wire_packets():
     w.flag(False)  # anim
     w.flag(False)  # recharge
     w.flag(False); w.flag(False)  # pda, crouch
-    w.flag(False)  # images
+    if flag_images:
+        write_flag_image(w, flag_images[0], True)
+    else:
+        w.flag(False)  # images
 
     w.flag(False)  # end ghosts
     packets.append((100, w.to_bytes()))
@@ -176,7 +191,11 @@ def scene_and_wire_packets():
     w2.u(15, 4); w2.u(0, 4); w2.u(0, 4); w2.u(0, 4)
     w2.flag(True); w2.flag(False); w2.flag(False)  # jet=True
     w2.u(100, 7); w2.u(0, 4); w2.flag(False)
-    w2.flag(False); w2.flag(False); w2.flag(False); w2.flag(False); w2.flag(False)  # anim, recharge, pda, crouch, images
+    w2.flag(False); w2.flag(False); w2.flag(False); w2.flag(False)  # anim, recharge, pda, crouch
+    if flag_images:
+        write_flag_image(w2, flag_images[1], False)
+    else:
+        w2.flag(False)  # images
     w2.flag(False)  # end ghosts
     packets.append((2500, w2.to_bytes()))
 
@@ -639,6 +658,18 @@ class IndexTest(unittest.TestCase):
         self.assertEqual((sheet["Ada"]["DuelWins"], sheet["Ada"]["DuelLosses"]), (2, 1))
         self.assertEqual((sheet["OpTioN!"]["DuelWins"], sheet["OpTioN!"]["DuelLosses"]), (1, 2))
         self.assertIn("<td>Duels W/L</td>", run_index(recording)["Info"]["StatsHtml"])
+
+    def test_carry_bit_without_take_messages(self):
+        # Team Rabbit announces no takes: the Player ghost's flag image (100 ms to 2500 ms) is the grab and flag time
+        recording = bytearray(struct.pack("<II", 2048, 2049))
+        for ms, packet in scene_and_wire_packets(flag_images=(0, -1)):
+            recording.extend(struct.pack("<IBH", ms, 255, len(packet)) + packet)
+        recording.extend(struct.pack("<I", 0xffffffff))
+        facts = run_index(recording, "--facts")
+        self.assertEqual([(e["Ms"], e["Type"], e["Player"], e.get("Detail")) for e in facts["Events"] if e["Type"] in ("carry", "grab")],
+                         [(100, "carry", "Ada", "2400"), (100, "grab", "Ada", "3d")])
+        ada = facts["Matches"][0]["Players"][0]
+        self.assertEqual((ada["Name"], ada["Grabs"], ada["Pickups"], ada["FlagMs"]), ("Ada", 1, 0, 2400))
 
     def test_facts_events_replay_to_the_sheet(self):
         # A CTF run as server messages; the recorder is Ada (slot 2048), so "the enemy flag" is Blue's
