@@ -602,6 +602,7 @@ sealed class TribesGameFiles
         // For multi-block maps, merge all unique cells into world batches using (originX + cell.FileX, originY + cell.FileY),
         // OR if all cells share 1 blockId, build that 1 block and send cell offsets for instant instancing!
         bool singleBlock = uniqueBlocks.Count == 1;
+        bool wrapEdges = singleBlock && layout.Cells.Count > 1;
         var batches = new Dictionary<string, (List<float> Verts, List<uint> Indices, byte Flags)>(StringComparer.OrdinalIgnoreCase);
 
         void EmitBlock(TribesTerrainBlock block, float ox, float oy)
@@ -612,7 +613,18 @@ sealed class TribesGameFiles
             ushort[] lm = block.CopyLightMap();
             int lmW = block.LightMapWidth;
 
-            float H(int x, int y) => h[Math.Clamp(y, 0, sy) * stride + Math.Clamp(x, 0, sx)];
+            // Repeating single-block maps (e.g. 5_CTF, CloakOfNight, TwinPeaksLT) can have mismatched opposite
+            // edges; wrapping x % sx / y % sy matches Tribes 1's repeat-edge stitching and closes open sky cracks.
+            float H(int x, int y)
+            {
+                if (wrapEdges)
+                {
+                    int wx = ((x % sx) + sx) % sx;
+                    int wy = ((y % sy) + sy) % sy;
+                    return h[wy * stride + wx];
+                }
+                return h[Math.Clamp(y, 0, sy) * stride + Math.Clamp(x, 0, sx)];
+            }
             (float nx, float ny, float nz) Normal(int x, int y)
             {
                 float hl = H(x - 1, y), hr = H(x + 1, y);

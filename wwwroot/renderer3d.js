@@ -666,7 +666,7 @@
         gl_Position = vec4(dot(d, uRight) * uScale.x, dot(d, uUp) * uScale.y, ndcZ, z);
         vUv = aUv;
         vNormal = uModelRot * ln + vec3(0.0, 0.0, 1e-5);
-        vDist = max(0.0, z);
+        vDist = length(d);
         vShade = uLightMap > 0.5 ? 1.0 : aShade;
         vLight = vec3(-1.0);
         if (uLightMap > 0.5 && uLightMap < 1.5 && aShade >= 0.0)
@@ -695,7 +695,7 @@
           vec3 light = (uAmbCol * (0.76 + 0.24 * hemi) + uSunCol * ndl) * vShade;
           lit = tex.rgb * uTint * clamp(light, 0.45, 1.38);
         }
-        float fog = clamp((vDist - uFogStart) / max(1.0, uFogEnd - uFogStart), 0.0, 0.85);
+        float fog = clamp((vDist - uFogStart) / max(1.0, uFogEnd - uFogStart), 0.0, 1.0);
         gl_FragColor = vec4(mix(lit, uFogColor, fog), tex.a);
       }`);
 
@@ -717,7 +717,7 @@
         gl_Position = vec4(dot(d, uRight) * uScale.x, dot(d, uUp) * uScale.y, ndcZ, z);
         gl_PointSize = uPointSize;
         vColor = aColor;
-        vDist = max(0.0, z);
+        vDist = length(d);
       }`, `
       precision mediump float;
       uniform vec3 uFogColor;
@@ -725,7 +725,7 @@
       varying vec3 vColor;
       varying float vDist;
       void main() {
-        float fog = clamp((vDist - uFogStart) / max(1.0, uFogEnd - uFogStart), 0.0, 0.88);
+        float fog = clamp((vDist - uFogStart) / max(1.0, uFogEnd - uFogStart), 0.0, 1.0);
         gl_FragColor = vec4(mix(vColor, uFogColor, fog), 1.0);
       }`);
 
@@ -749,7 +749,7 @@
         gl_Position = vec4(dot(d, uRight) * uScale.x, dot(d, uUp) * uScale.y, ndcZ, z);
         vUv = aUv;
         vColor = aColor;
-        vDist = max(0.0, z);
+        vDist = length(d);
       }`, `
       precision mediump float;
       uniform sampler2D uTex;
@@ -759,13 +759,13 @@
       varying float vDist;
       void main() {
         vec4 tex = texture2D(uTex, vUv);
-        float fog = clamp((vDist - uFogStart) / max(1.0, uFogEnd - uFogStart), 0.0, 0.85);
+        float fog = clamp((vDist - uFogStart) / max(1.0, uFogEnd - uFogStart), 0.0, 1.0);
         vec4 c = tex * vColor;
         if (uAdditive > 0.5) {
-          c.rgb *= c.a * (1.0 - fog * 0.75);
+          c.rgb *= c.a * (1.0 - fog);
           gl_FragColor = vec4(c.rgb, 1.0);
         } else {
-          c.a *= (1.0 - fog * 0.75);
+          c.a *= (1.0 - fog);
           if (c.a < 0.01) discard;
           gl_FragColor = c;
         }
@@ -1358,7 +1358,16 @@
               const parsed = parseTerrainBinary(buf);
               if (token === this._loadToken) {
                 const uploaded = this._uploadBatches(parsed.batches);
-                this._terrainGpu = { cells: parsed.cells, batches: uploaded };
+                let tile = null;
+                if (parsed.cells.length > 1) {
+                  const xs = [...new Set(parsed.cells.map(c => c[0]))].sort((a, b) => a - b);
+                  const ys = [...new Set(parsed.cells.map(c => c[1]))].sort((a, b) => a - b);
+                  if (xs.length >= 2 && ys.length >= 2) {
+                    const stepX = xs[1] - xs[0], stepY = ys[1] - ys[0];
+                    if (stepX > 64 && stepY > 64) tile = { baseX: xs[0], baseY: ys[0], stepX, stepY };
+                  }
+                }
+                this._terrainGpu = { cells: parsed.cells, batches: uploaded, tile };
                 this.assetStats.terrain = true;
                 // Each terrain square maps one whole tile: REPEAT would filter the opposite edge into every border (grid seams).
                 for (const b of uploaded) this._queueTexture(b.texName, '', apiKey, token, onUpdate, true);
@@ -2627,8 +2636,12 @@
       const rawAmb = scene.sun?.ambient || [0.48, 0.50, 0.54];
       const ambCol = [Math.max(0.42, rawAmb[0]), Math.max(0.44, rawAmb[1]), Math.max(0.46, rawAmb[2])];
       const wideCam = this.mode === 'overview' || this.mode === 'free';
-      const fogStart = wideCam ? 650 : Math.max(180, scene.terrain?.hazeDistance || 350);
-      const fogEnd = wideCam ? 2600 : Math.max(fogStart + 350, scene.terrain?.visibleDistance || 1400);
+      const terVis = scene.terrain?.visibleDistance || 1400;
+      const terHaze = scene.terrain?.hazeDistance || 0;
+      const fogEnd = wideCam ? Math.max(2600, terVis) : Math.max(280, terVis);
+      const fogStart = wideCam
+        ? Math.min(fogEnd - 300, Math.max(650, terHaze))
+        : (terHaze > 0 && terHaze < fogEnd ? terHaze : Math.max(120, fogEnd * 0.55));
 
       const dynTris = [];
       const dynLines = [];
@@ -2675,11 +2688,22 @@
         gl.uniform1f(texU.uFogStart, fogStart);
         gl.uniform1f(texU.uFogEnd, fogEnd);
 
-        // Terrain cells
+        // Terrain cells (single-block repeating terrain tiles infinitely around the camera, matching Tribes 1 GridFile)
         if (this._terrainGpu) {
           gl.uniform1f(texU.uLightMap, this.terrainLightMap === false ? 2 : 1); // false: debug view, light map off (sun shading)
-          for (const cell of this._terrainGpu.cells) {
-            this._drawTexturedMesh(this._terrainGpu.batches, [cell[0], cell[1], 0], IDENTITY_MAT3);
+          const tile = this._terrainGpu.tile;
+          if (tile) {
+            const cx0 = tile.baseX + Math.floor((cam.pos[0] - tile.baseX) / tile.stepX) * tile.stepX;
+            const cy0 = tile.baseY + Math.floor((cam.pos[1] - tile.baseY) / tile.stepY) * tile.stepY;
+            for (let ty = -1; ty <= 1; ty++) {
+              for (let tx = -1; tx <= 1; tx++) {
+                this._drawTexturedMesh(this._terrainGpu.batches, [cx0 + tx * tile.stepX, cy0 + ty * tile.stepY, 0], IDENTITY_MAT3);
+              }
+            }
+          } else {
+            for (const cell of this._terrainGpu.cells) {
+              this._drawTexturedMesh(this._terrainGpu.batches, [cell[0], cell[1], 0], IDENTITY_MAT3);
+            }
           }
           gl.uniform1f(texU.uLightMap, 0);
         }

@@ -858,10 +858,14 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
 
                         float dt = time > pat.PrevMs ? (time - pat.PrevMs) / 1000f : 0f;
                         float estVz = hasLocalVel ? localVz : (pat.HasPos && dt > 0.015f && dt < 0.4f ? (pz - pat.PrevZ) / dt : pat.PrevVZ);
-                        if (!pat.PrevContact && curContact && !g.Player.Dead && !curMounted && time - pat.LastLandMs >= 350)
+                        // Remote players already send authoritative landing animations (anim 15/16) above; only synthesize
+                        // the local player's hard-landing clunk when vertical velocity genuinely slams to a stop on contact
+                        // (not during normal hops or downhill skiing where VZ stays strongly negative along the slope).
+                        if (g.Index == stream.ControlGhost && hasLocalVel && !pat.PrevContact && curContact &&
+                            !g.Player.Dead && !curMounted && time - pat.LastLandMs >= 500)
                         {
-                            float impactVz = MathF.Min(pat.PrevVZ, estVz);
-                            if (impactVz < -10.5f)
+                            float impactDvz = localVz - pat.PrevVZ;
+                            if (pat.PrevVZ <= -16.5f && impactDvz >= 13.0f && localVz > pat.PrevVZ * 0.45f)
                             {
                                 string landWav = null;
                                 if (pArm != null)
@@ -870,7 +874,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                                     if (ls >= 0) stream.SoundNames.TryGetValue(ls, out landWav);
                                 }
                                 landWav ??= "Land_On_Ground.wav";
-                                double gain = Math.Clamp((-impactVz - 8f) / 22f, 0.48f, 0.88f);
+                                double gain = Math.Clamp((impactDvz - 10f) / 22f, 0.45f, 0.85f);
                                 AddSoundCue(time, landWav, 1, px, py, pz, gain);
                                 pat.LastLandMs = time;
                             }
