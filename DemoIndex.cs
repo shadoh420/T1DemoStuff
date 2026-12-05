@@ -8,6 +8,8 @@ record SceneStatic(int Ghost, string Kind, string Name, string Shape, int Team, 
 record SceneActor(int Ghost, string Kind, string Class, string Shape, string Skin, int ClientId, int Team, string Name, List<double[]> Samples);
 record SceneTerrain(string Ted, float OriginX, float OriginY, float VisibleDistance, float HazeDistance);
 record SceneSun(float Azimuth, float Incidence, float[] Intensity, float[] Ambient);
+// One per mission of a recording that changes map: the scene's terrain, palette, volumes and sky from StartMs on.
+record SceneMission(uint StartMs, SceneTerrain Terrain, string Palette, List<string> Volumes, string SkyDml, float[] SkyColor, float[] HazeColor, SceneSun Sun);
 record DemoScene(
     List<ScenePlayer> Players,
     List<SceneStatic> Statics,
@@ -34,10 +36,20 @@ record DemoScene(
     List<string> TeamNames,
     List<double[]> TeamScores,
     List<double[]> Explosions,
-    float Gravity);
+    float Gravity,
+    List<SceneMission> Missions);
 
 record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string Warning, List<Mark> Marks, List<Point> Route, DemoScene Scene, DemoInfo Info)
 {
+    sealed class MissionScan
+    {
+        public SceneTerrain Terrain;
+        public string Palette, SkyDml;
+        public readonly List<string> Volumes = new();
+        public float[] Sky, Haze;
+        public SceneSun Sun;
+    }
+
     static double R2(double v) => double.IsFinite(v) ? Math.Round(v, 2) : 0;
     static double R3(double v) => double.IsFinite(v) ? Math.Round(v, 3) : 0;
     // Not trimmed at the end: a message may end in a player name with a trailing space ("Sorry Friend ").
@@ -114,10 +126,21 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
         var serverRiseMs = new Dictionary<int, uint>();
         int lastMissionResets = 0;
         uint missionStartMs = 0;
+        var missionStarts = new List<(uint Ms, int Mission)> { (0, 0) };
+        var missionScans = new Dictionary<int, MissionScan>();
+        var ghostMission = new Dictionary<TribesGhost, int>();
+        // The mission that created a ghost: one left over from the previous mission for a few packets after the reset
+        // keeps that mission (its scene and its buildings are not the new one's).
+        int GhostMission(TribesGhost g)
+        {
+            if (!ghostMission.TryGetValue(g, out int gm)) ghostMission[g] = gm = stream.MissionResets;
+            return gm;
+        }
         void SyncMissionReset()
         {
             if (stream.MissionResets == lastMissionResets) return;
             lastMissionResets = stream.MissionResets;
+            missionStarts.Add((time, stream.MissionResets));
             foreach (var ps in persistedStatics.Values) allStatics.Add(ps with { EndMs = time });
             persistedStatics.Clear();
             missionStartMs = time;
@@ -670,30 +693,48 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                 // The scene draws the first mission's terrain: its palette and volumes come from the same mission
                 // (a later mission's palette or .vol set on that terrain renders it as rainbow static).
                 bool sceneMission = terrain == null || stream.MissionResets == terrainMission;
+                // Each mission's own scene comes from the ghosts it created.
+                MissionScan ms = null;
+                if (g.Class is "SimVolume" or "SimPalette" or "SimTerrain" || g.Sky != null || g.Planet != null)
+                {
+                    int gm = GhostMission(g);
+                    if (!missionScans.TryGetValue(gm, out ms)) missionScans[gm] = ms = new MissionScan();
+                }
                 if (g.Class == "SimVolume" && !string.IsNullOrWhiteSpace(g.Name))
                 {
                     if (sceneMission && volumeSet.Add(g.Name)) volumes.Add(g.Name);
+                    if (!ms.Volumes.Contains(g.Name, StringComparer.OrdinalIgnoreCase)) ms.Volumes.Add(g.Name);
                 }
                 else if (g.Class == "SimPalette" && !string.IsNullOrWhiteSpace(g.Name))
                 {
                     if (sceneMission || palette == null) palette = g.Name;
+                    ms.Palette = g.Name;
                 }
-                else if (g.Class == "SimTerrain" && !string.IsNullOrWhiteSpace(g.Name) && terrain == null)
+                else if (g.Class == "SimTerrain" && !string.IsNullOrWhiteSpace(g.Name))
                 {
-                    terrain = new SceneTerrain(g.Name, g.X, g.Y, stream.TerrainVisibleDistance, stream.TerrainHazeDistance);
-                    terrainMission = stream.MissionResets;
+                    ms.Terrain ??= new SceneTerrain(g.Name, g.X, g.Y, stream.TerrainVisibleDistance, stream.TerrainHazeDistance);
+                    if (terrain == null)
+                    {
+                        terrain = ms.Terrain;
+                        terrainMission = stream.MissionResets;
+                    }
                 }
                 else if (g.Sky != null)
                 {
                     if (skyDml == null && !string.IsNullOrWhiteSpace(g.Sky.Dml)) skyDml = g.Sky.Dml;
                     skyColor ??= ValidColor(g.Sky.SkyColor);
                     hazeColor ??= ValidColor(g.Sky.HazeColor);
+                    if (ms.SkyDml == null && !string.IsNullOrWhiteSpace(g.Sky.Dml)) ms.SkyDml = g.Sky.Dml;
+                    ms.Sky ??= ValidColor(g.Sky.SkyColor);
+                    ms.Haze ??= ValidColor(g.Sky.HazeColor);
                 }
-                else if (g.Planet != null && sun == null)
+                else if (g.Planet != null && (sun == null || ms.Sun == null))
                 {
-                    sun = new SceneSun(g.Planet.Azimuth, g.Planet.Incidence,
+                    var planetSun = new SceneSun(g.Planet.Azimuth, g.Planet.Incidence,
                         ValidColor(g.Planet.Intensity) ?? new[] { 0.85f, 0.83f, 0.78f },
                         ValidColor(g.Planet.Ambient) ?? new[] { 0.35f, 0.38f, 0.42f });
+                    sun ??= planetSun;
+                    ms.Sun ??= planetSun;
                 }
 
                 if (g.Player != null)
@@ -1101,7 +1142,8 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                     continue;
                 }
                 if (g.HasPosition && Sane(g.X, g.Y, g.Z) &&
-                    g.Class is "InteriorShape" or "FearInteriorShape" or "StaticShape" or "Turret" or "Sensor" or "Moveable" or "Item")
+                    g.Class is "InteriorShape" or "FearInteriorShape" or "StaticShape" or "Turret" or "Sensor" or "Moveable" or "Item" &&
+                    GhostMission(g) == stream.MissionResets)
                 {
                     ExpandBounds(g.X, g.Y, g.Z);
                     bool isInterior = g.Class is "InteriorShape" or "FearInteriorShape";
@@ -1303,6 +1345,13 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
             : new[] { -100f, -100f, 0f, 100f, 100f, 50f };
         foreach (var s in activeStatics.Values) allStatics.Add(s with { EndMs = end });
         foreach (var s in persistedStatics.Values) allStatics.Add(s with { EndMs = end });
+        // A recording that changes map gets each mission's scene (the viewer switches terrain with it); the
+        // top-level terrain, palette, volumes and sky stay the first map's. Statics already end with their mission.
+        var missions = missionStarts
+            .Where(m => missionScans.TryGetValue(m.Mission, out var scan) && scan.Terrain != null)
+            .Select(m => { var scan = missionScans[m.Mission]; return new SceneMission(m.Ms, scan.Terrain, scan.Palette, scan.Volumes, scan.SkyDml, scan.Sky, scan.Haze, scan.Sun); })
+            .ToList();
+        if (missions.Select(m => m.Terrain.Ted.ToLowerInvariant()).Distinct().Count() < 2) missions.Clear();
         foreach (var arm in stream.Armors.Values)
             if (arm.JetSound >= 0 && stream.SoundNames.TryGetValue(arm.JetSound, out var jWav))
                 SoundFileId(jWav);
@@ -1315,7 +1364,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
             teamNames.Add(stream.Teams.TryGetValue(ti, out var tinfo) && !string.IsNullOrWhiteSpace(tinfo.Name) ? tinfo.Name : $"Team {ti}");
         var scene = new DemoScene(players, allStatics, actors, controls, skyColor, hazeColor, bounds,
             volumes, palette, terrain, skyDml, sun, weaponShapes, soundFiles, sounds,
-            weaponNames, weaponMounts, packShapes, packNames, packMounts, effectShapeSet.ToList(), hudSamples, teamNames, teamScores, explosions, Gravity);
+            weaponNames, weaponMounts, packShapes, packNames, packMounts, effectShapeSet.ToList(), hudSamples, teamNames, teamScores, explosions, Gravity, missions);
         return new(end, $"{rec.VersionMajor}.{rec.VersionMinor}", rec.Packets.Count, count, warning,
             marks.OrderBy(m => m.Ms).ToList(), route, scene, info.Finish(end));
     }

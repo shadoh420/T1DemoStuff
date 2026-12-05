@@ -553,7 +553,7 @@
   }
 
   // ==================== MediaRecorder Real-Time Fallback ====================
-  async function fallbackMediaRecorder({ segments, width, height, fps, format, renderFrame, isAborted, onStatus }) {
+  async function fallbackMediaRecorder({ segments, width, height, fps, format, renderFrame, frameReady, isAborted, onStatus }) {
     if (typeof MediaRecorder === 'undefined')
       throw Error('This browser does not support client-side video export. Try Firefox, Chrome, or Edge.');
     const mimeCandidates = format === 'mp4'
@@ -581,6 +581,7 @@
         const count = Math.max(1, Math.round((seg.end - seg.start) * fps));
         for (let i = 0; i < count; i++) {
           if (isAborted()) throw Error('Export cancelled.');
+          if (frameReady) await frameReady(seg.item, Math.min(seg.end, seg.start + i / fps));
           const t0 = performance.now();
           renderFrame(canvas, ctx, seg.item, Math.min(seg.end, seg.start + i / fps));
           done++;
@@ -599,18 +600,19 @@
   }
 
   // ==================== Public Web Exporter ====================
-  async function exportSegments({ segments, width, height, fps, format, renderFrame, audioEngine, camFor, isAborted, onStatus }) {
+  // frameReady(item, t), optional: awaited before each frame (a recording that changes map loads that frame's map).
+  async function exportSegments({ segments, width, height, fps, format, renderFrame, frameReady, audioEngine, camFor, isAborted, onStatus }) {
     const fmt = (format || 'mp4').toLowerCase() === 'mkv' ? 'mkv' : 'mp4';
     const w = (width | 0) & ~1;
     const h = (height | 0) & ~1;
 
     if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
-      return await fallbackMediaRecorder({ segments, width: w, height: h, fps, format: fmt, renderFrame, isAborted, onStatus });
+      return await fallbackMediaRecorder({ segments, width: w, height: h, fps, format: fmt, renderFrame, frameReady, isAborted, onStatus });
     }
 
     const vPick = await pickVideoConfig(fmt, w, h, fps);
     if (!vPick) {
-      return await fallbackMediaRecorder({ segments, width: w, height: h, fps, format: fmt, renderFrame, isAborted, onStatus });
+      return await fallbackMediaRecorder({ segments, width: w, height: h, fps, format: fmt, renderFrame, frameReady, isAborted, onStatus });
     }
 
     const canvas = document.createElement('canvas');
@@ -647,6 +649,7 @@
           if (isAborted()) throw Error('Export cancelled.');
           if (vErr) throw Error('Video encode error: ' + vErr.message);
           const t = Math.min(seg.end, seg.start + i / fps);
+          if (frameReady) await frameReady(seg.item, t);
           renderFrame(canvas, ctx, seg.item, t);
           const tsUs = Math.round(doneFrames * 1e6 / fps);
           const vf = new VideoFrame(canvas, { timestamp: tsUs, duration: frameDurUs });

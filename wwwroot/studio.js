@@ -300,10 +300,23 @@ function draw2D(targetCtx = ctx, w = null, h = null, item = demo, atSec = positi
   targetCtx.fillStyle = '#101819'; targetCtx.fillRect(0, 0, drawW, drawH);
 }
 
+// A recording that changes map loads the map of the mission at t; the loading bar closes when it is in.
+let missionLoad = null;
+function syncMap(item, t) {
+  const load = renderer3d.syncMission(item, t);
+  if (load && load !== missionLoad) {
+    missionLoad = load;
+    load.finally(() => { if (missionLoad === load) setLoading(null); });
+  }
+  return load;
+}
 function renderCurrentView() {
   if (usingVideo()) return;
   if (isRoute2D()) draw2D();
-  else renderer3d.render(demo, position);
+  else {
+    if (!exporting) syncMap(demo, position); // an export loads its own frames' maps
+    renderer3d.render(demo, position);
+  }
 }
 
 // Timeline events after the OpenTribes demo bar rules: every midair and capture; the recording player's
@@ -817,6 +830,7 @@ async function renderSegmentsToVideo(segments, format, filename) {
         height: h,
         fps,
         format,
+        frameReady: use2d ? null : syncMap,
         renderFrame: (canvas, ctx, item, t) => {
           if (use2d) {
             draw2D(ctx, w, h, item, t);
@@ -888,6 +902,7 @@ async function renderSegmentsToVideo(segments, format, filename) {
         if (use2d) {
           draw2D(offCtx, w, h, seg.item, t);
         } else {
+          await syncMap(seg.item, t);
           renderer3d.render(seg.item, t, { w, h });
           renderer3d.compositeTo(offscreen);
         }

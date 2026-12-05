@@ -594,6 +594,22 @@
     return null;
   }
 
+  // A recording that changes map carries each mission's scene (scene.missions, each from its startMs on): the one in
+  // force at ms, the key that says whether two need different assets, and the scene as that mission draws it.
+  function missionAt(scene, ms) {
+    const list = scene?.missions;
+    if (!list || !list.length) return null;
+    let m = list[0];
+    for (const x of list) if (x.startMs <= ms) m = x;
+    return m;
+  }
+  const missionKey = m => m ? `${m.terrain?.ted}|${m.palette}|${(m.volumes || []).join(',')}`.toLowerCase() : '';
+  function missionScene(scene, m) {
+    if (!m) return scene;
+    return { ...scene, terrain: m.terrain, palette: m.palette || scene.palette, volumes: m.volumes || [],
+             skyDml: m.skyDml, skyColor: m.skyColor, hazeColor: m.hazeColor, sun: m.sun || scene.sun };
+  }
+
   function parseTerrainBinary(buf) {
     const dv = new DataView(buf);
     let p = 0;
@@ -1286,11 +1302,30 @@
       });
     }
 
-    async loadDemoAssets(demo, apiKey, onUpdate, onProgress) {
+    // Recordings that change map: load the map of the mission at timeSec when playback, a seek or an export crosses
+    // into one on another map. Resolves when that mission's assets are loaded.
+    syncMission(demo, timeSec) {
+      if (demo?.scene?.missions?.length && demo === this._assetDemo && this._assetArgs &&
+          missionKey(missionAt(demo.scene, timeSec * 1000)) !== this._assetMissionKey)
+        this._assetLoad = this.loadDemoAssets(demo, ...this._assetArgs, timeSec);
+      return this._assetLoad;
+    }
+
+    async loadDemoAssets(demo, apiKey, onUpdate, onProgress, timeSec) {
       if (!this.gpu || !demo?.scene) return false;
       const token = ++this._loadToken;
       this._clearGpuAssets();
-      const sc = demo.scene;
+      const mission = missionAt(demo.scene, (timeSec ?? (this._lastDemo === demo ? this._lastTimeSec || 0 : 0)) * 1000);
+      const sc = missionScene(demo.scene, mission);
+      this._assetDemo = demo;
+      this._assetScene = sc;
+      this._assetMissionKey = missionKey(mission);
+      this._assetArgs = [apiKey, onUpdate, onProgress];
+      // Statics of this map: those overlapping any mission that loads the same assets (a restart keeps its map).
+      const list = demo.scene.missions || [];
+      const ranges = list.map((m, i) => [i ? m.startMs : 0, i + 1 < list.length ? list[i + 1].startMs : Infinity, missionKey(m)])
+        .filter(r => r[2] === this._assetMissionKey);
+      const onThisMap = s => !mission || ranges.some(r => s.startMs < r[1] && s.endMs > r[0]);
       this.assetStats.loading = true;
       if (onUpdate) onUpdate();
       try {
@@ -1419,7 +1454,7 @@
         const shapePaths = new Set();
         const playerSkins = new Set();
         for (const s of sc.statics || []) {
-          if (!s.shape) continue;
+          if (!s.shape || !onThisMap(s)) continue;
           if (s.kind === 'Interior') interiorPaths.add(s.shape);
           else shapePaths.add(s.shape);
         }
@@ -2638,9 +2673,12 @@
       }
 
       this._lastDemo = demo;
+      this._lastTimeSec = timeSec;
       this._ensureFallbackBuffers(demo);
       const ms = timeSec * 1000;
       const scene = demo.scene;
+      // Sky, sun and fog of the map whose assets are loaded (a recording that changes map loads one at a time).
+      const look = (demo === this._assetDemo && this._assetScene) || scene;
       const hud = sampleHud(scene.hudSamples, ms);
       const players = [];
       const vehicles = [];
@@ -2666,25 +2704,25 @@
       const sy = sx * (cssW / cssH);
 
       // Sun & sky colors from the demo (keep legible fallback if sky/haze is zeroed)
-      const rawSky = scene.skyColor;
-      const rawHaze = scene.hazeColor;
+      const rawSky = look.skyColor;
+      const rawHaze = look.hazeColor;
       const brightEnough = c => c && (c[0] + c[1] + c[2]) > 0.15;
       // Zeroed colours on a night or dusk mission (palette alien.night.ppl, sky nightsky.dml) get a dark fallback.
-      const timeOfDay = `${scene.palette || ''} ${scene.skyDml || ''}`.toLowerCase();
+      const timeOfDay = `${look.palette || ''} ${look.skyDml || ''}`.toLowerCase();
       const night = timeOfDay.includes('night'), dusk = !night && timeOfDay.includes('dusk');
       const skyCol = brightEnough(rawSky) ? rawSky : night ? [0.03, 0.04, 0.09] : dusk ? [0.24, 0.20, 0.32] : [0.28, 0.46, 0.68];
       const hazeCol = brightEnough(rawHaze) ? rawHaze : night ? [0.07, 0.08, 0.13] : dusk ? [0.46, 0.34, 0.34] : [0.58, 0.67, 0.72];
-      const az = scene.sun?.azimuth ?? 0.8;
-      const inc = scene.sun?.incidence ?? 0.75;
+      const az = look.sun?.azimuth ?? 0.8;
+      const inc = look.sun?.incidence ?? 0.75;
       const sunDir = [Math.cos(inc) * Math.sin(az), Math.cos(inc) * Math.cos(az), Math.max(0.32, Math.sin(inc))];
       const sunLen = hypot3(sunDir[0], sunDir[1], sunDir[2]) || 1;
       sunDir[0] /= sunLen; sunDir[1] /= sunLen; sunDir[2] /= sunLen;
-      const sunCol = scene.sun?.intensity || [0.92, 0.90, 0.84];
-      const rawAmb = scene.sun?.ambient || [0.48, 0.50, 0.54];
+      const sunCol = look.sun?.intensity || [0.92, 0.90, 0.84];
+      const rawAmb = look.sun?.ambient || [0.48, 0.50, 0.54];
       const ambCol = [Math.max(0.42, rawAmb[0]), Math.max(0.44, rawAmb[1]), Math.max(0.46, rawAmb[2])];
       const wideCam = this.mode === 'overview' || this.mode === 'free';
-      const terVis = scene.terrain?.visibleDistance || 1400;
-      const terHaze = scene.terrain?.hazeDistance || 0;
+      const terVis = look.terrain?.visibleDistance || 1400;
+      const terHaze = look.terrain?.hazeDistance || 0;
       const fogEnd = wideCam ? Math.max(2600, terVis) : Math.max(280, terVis);
       // At least a short fade: haze 290 against visibility 300 (StoneDust) would be a 10 m wall.
       const fogStart = Math.min(fogEnd - Math.max(40, fogEnd * 0.18), wideCam
