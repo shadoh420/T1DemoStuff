@@ -4,6 +4,7 @@
 using System.Globalization;
 using System.Net;
 using System.Text;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using ArenaPrototype.MapCompatibility.Tribes.Wire;
 
@@ -76,7 +77,21 @@ sealed class DemoInfo
     public List<DemoPlayerSeen> Players { get; set; } = new();
     public List<DemoMatch> Matches { get; set; } = new();
     public string StatsHtml { get; set; }
+    // For --facts only (not in the index the page loads).
+    [JsonIgnore] public List<FactEvent> Events { get; set; } = new();
+    [JsonIgnore] public List<FactMessage> Messages { get; set; } = new();
 }
+
+// One counted fact, in time order: what the stat sheet tallied and when. Match is the index into Matches of the
+// sheet it counted toward; null for warm-up before "Match started." and for missions with no sheet.
+// Types: join, leave, rename (Other is the old name), team, kill, teamkill, suicide, death (no killer), carrierkill,
+// grab, pickup, drop, cap, assist, return (Detail "standoff"), flagreset, objective, round, score (Other is the
+// score; Detail "server" when the server sent it, else counted from captures). Flag events name the flag's team,
+// or for Find and Retrieve the flag in Detail.
+record FactEvent(uint Ms, int? Match, string Type, string Player = null, string Other = null, int? Team = null, string Detail = null, int? Client = null);
+// A server message (types 0 and 1) as received, sender slot and ~w sound suffix included: lets stats be rebuilt
+// when the wording rules improve, without the recording.
+record FactMessage(uint Ms, int From, int Type, string Text);
 
 // A death message: Kind is Kill, TeamKill, Suicide or Death (no killer).
 record DeathMessage(string Kind, string Category, string Killer, string Victim);
@@ -126,6 +141,14 @@ sealed class DemoInfoBuilder
     readonly HashSet<string> _names = new(StringComparer.Ordinal);
     readonly Dictionary<(uint, string), string> _deathTexts = new();
     DemoMatch _match;
+    // Every DemoMatch gets the next sequence number; events carry it until Finish maps it to the Matches index.
+    int _seq;
+    readonly Dictionary<int, int> _matchIndex = new();
+    readonly List<(FactEvent Event, int Seq)> _events = new();
+    Dictionary<int, (string Name, int Team)> _slots = new();
+    DemoMatch NewMatch(uint ms) { _seq++; return new DemoMatch { StartMs = ms }; }
+    void Fact(uint ms, string type, string player = null, string other = null, int? team = null, string detail = null, int? client = null) =>
+        _events.Add((new FactEvent(ms, null, type, player, other, team, detail, client), _seq));
     Dictionary<string, DemoPlayerStats> _stats = new(StringComparer.Ordinal);
     int _rosterVersion = -1, _missionResets = -1;
     // Flag state per team: 0 at base, 1 carried, 2 in the field; who carries it and who carried it this run.
@@ -167,6 +190,21 @@ sealed class DemoInfoBuilder
         }
         if (_stream.RosterVersion == _rosterVersion) return;
         _rosterVersion = _stream.RosterVersion;
+        // By client slot, so a rename in place reads as a rename, not a leave and a join.
+        var slots = new Dictionary<int, (string Name, int Team)>();
+        foreach (var (id, p) in _stream.Players)
+        {
+            if (string.IsNullOrWhiteSpace(p.Name)) continue;
+            if (!_slots.TryGetValue(id, out var was)) Fact(ms, "join", p.Name, team: p.Team, client: id);
+            else
+            {
+                if (was.Name != p.Name) Fact(ms, "rename", p.Name, was.Name, client: id);
+                if (was.Team != p.Team) Fact(ms, "team", p.Name, team: p.Team, client: id);
+            }
+            slots[id] = (p.Name, p.Team);
+        }
+        foreach (var (id, was) in _slots) if (!slots.ContainsKey(id)) Fact(ms, "leave", was.Name, team: was.Team, client: id);
+        _slots = slots;
         var present = new HashSet<string>(StringComparer.Ordinal);
         foreach (var p in _stream.Players.Values)
         {
@@ -195,7 +233,8 @@ sealed class DemoInfoBuilder
     {
         if (dropCurrent) foreach (var s in _stats.Values) { if (s.Present) CloseSpan(s, ms); }
         else EndMatch(ms);
-        _match = new DemoMatch { Mission = mission, Type = type, StartMs = ms };
+        _match = NewMatch(ms);
+        _match.Mission = mission; _match.Type = type;
         var carry = _stats.Values.Where(s => s.Present).Select(s => (s.Name, s.SpanTeam)).ToList();
         _stats = new Dictionary<string, DemoPlayerStats>(StringComparer.Ordinal);
         foreach (var (name, team) in carry) { var s = Stat(name); s.Present = true; s.SpanTeam = team; s.SpanStart = ms; }
@@ -235,7 +274,10 @@ sealed class DemoInfoBuilder
         _match.Players = _stats.Values.Where(s => s.TeamMs.Count > 0 || s.Kills + s.Deaths + s.Suicides + s.Caps + s.Grabs + s.Pickups + s.Drops + s.Returns > 0).ToList();
         // A sheet only for a match where something happened; every mission still shows in Missions.
         if (_match.Players.Any(p => p.Kills + p.Suicides + p.TeamKills + p.Caps + p.Grabs > 0) || _match.Rounds.Count > 0 || _match.Caps.Count > 0)
+        {
+            _matchIndex[_seq] = _info.Matches.Count;
             _info.Matches.Add(_match);
+        }
         _match = null;
     }
 
@@ -265,7 +307,7 @@ sealed class DemoInfoBuilder
 
     void SetMission(string name, string type)
     {
-        _match ??= new DemoMatch();
+        _match ??= NewMatch(0);
         _match.Mission ??= name;
         if (type != null) _match.Type ??= type;
         var last = _info.Missions.LastOrDefault();
@@ -303,7 +345,7 @@ sealed class DemoInfoBuilder
     {
         Sync(ms);
         _now = ms;
-        _match ??= new DemoMatch { StartMs = ms };
+        _match ??= NewMatch(ms);
         if (text == "Match started.")
         {
             // Warm-up does not count: restart the sheet with the players as they stand.
@@ -316,7 +358,7 @@ sealed class DemoInfoBuilder
         if (d != null)
         {
             _deathTexts[(ms, text)] = d.Victim;
-            Apply(d);
+            Apply(d, ms);
             return d;
         }
         // Carrier kills are inferred from the kill and the drop; the server's bonus line would count them twice.
@@ -332,8 +374,12 @@ sealed class DemoInfoBuilder
         return null;
     }
 
-    void Apply(DeathMessage d)
+    // A server message as received, for the facts export.
+    public void OnRawMessage(uint ms, int from, int msgType, string text) => _info.Messages.Add(new FactMessage(ms, from, msgType, text));
+
+    void Apply(DeathMessage d, uint ms)
     {
+        Fact(ms, d.Kind.ToLowerInvariant(), d.Killer ?? d.Victim, d.Killer != null ? d.Victim : null, detail: d.Category);
         void Weapon(string name, int slot) { var s = Stat(name); if (!s.Weapons.TryGetValue(d.Category, out var kd)) s.Weapons[d.Category] = kd = new int[2]; kd[slot]++; }
         switch (d.Kind)
         {
@@ -348,7 +394,7 @@ sealed class DemoInfoBuilder
                 // A flag carrier kill: the victim carries a flag, or dropped one just before this message.
                 if (_flags.Values.Any(f => f.State == 1 && f.Carrier == d.Victim) ||
                     (_lastDrop.TryGetValue(d.Victim, out uint dropMs) && _now - dropMs <= 1000))
-                    Stat(d.Killer).CarrierKills++;
+                { Stat(d.Killer).CarrierKills++; Fact(ms, "carrierkill", d.Killer, d.Victim); }
                 else _lastKill[d.Victim] = (d.Killer, _now);
                 break;
         }
@@ -358,29 +404,39 @@ sealed class DemoInfoBuilder
     uint _now;
 
     // A kill that only a mod's own wording reports, paired by name with a death.
-    public void OnOtherKill(string killer, string victim)
+    public void OnOtherKill(uint ms, string killer, string victim)
     {
-        Apply(new DeathMessage("Kill", "Other", killer, victim));
+        Apply(new DeathMessage("Kill", "Other", killer, victim), ms);
     }
 
     // A round, game or match win ("Intensive has won the game"); returns the team or -1.
-    public int OnRoundWin(string team)
+    public int OnRoundWin(uint ms, string team)
     {
         int t = TeamByName(team);
+        Fact(ms, "round", team: t, detail: team);
         if (t >= 0 && _match != null) _match.Rounds[Key(t)] = (_match.Rounds.TryGetValue(Key(t), out int n) ? n : 0) + 1;
         return t;
     }
 
     readonly Dictionary<int, int> _teamScore = new();
     bool _hadServerScore;
-    public void OnTeamScore(int team, int score, bool fromServer = false)
+    public void OnTeamScore(uint ms, int team, int score, bool fromServer = false)
     {
+        if (!_teamScore.TryGetValue(team, out int was) || was != score)
+            Fact(ms, "score", other: score.ToString(CultureInfo.InvariantCulture), team: team, detail: fromServer ? "server" : null);
         _teamScore[team] = score;
         if (fromServer && score != 0) _hadServerScore = true;
     }
 
+    // A tower capture or destroyed objective (the message in Detail).
+    public void OnObjective(uint ms, int team, string who, string text)
+    {
+        Fact(ms, "objective", Who(who), team: team, detail: text);
+        TallyObjective(team);
+    }
+
     // A tower or objective capture for the capper's team.
-    public void OnObjective(int team)
+    void TallyObjective(int team)
     {
         if (team >= 0 && _match != null) _match.Caps[Key(team)] = (_match.Caps.TryGetValue(Key(team), out int n) ? n : 0) + 1;
     }
@@ -396,6 +452,7 @@ sealed class DemoInfoBuilder
             int team = TeamByName(m.Groups[2].Value); if (team < 0) return;
             string who = Who(m.Groups[1].Value); var f = F(team);
             if (f.State == 2) Stat(who).Pickups++; else { Stat(who).Grabs++; f.Run = new List<string>(); }
+            Fact(ms, f.State == 2 ? "pickup" : "grab", who, team: team);
             f.Run.Add(who);
             _flags[team] = (1, who, ms, f.Run);
         }
@@ -404,9 +461,10 @@ sealed class DemoInfoBuilder
             int team = TeamByName(m.Groups[2].Value); if (team < 0) return;
             string who = Who(m.Groups[1].Value);
             EndCarry(team); Stat(who).Drops++;
+            Fact(ms, "drop", who, team: team);
             _lastDrop[who] = ms;
             // Killed first, the flag dropped after: that kill was a carrier kill.
-            if (_lastKill.Remove(who, out var k) && ms - k.Ms <= 1000) Stat(k.Killer).CarrierKills++;
+            if (_lastKill.Remove(who, out var k) && ms - k.Ms <= 1000) { Stat(k.Killer).CarrierKills++; Fact(ms, "carrierkill", k.Killer, who); }
             _flags[team] = (2, null, ms, F(team).Run);
         }
         else if ((m = Regex.Match(text, @"^(.+?) captured the (.+) flag!")).Success)
@@ -414,7 +472,8 @@ sealed class DemoInfoBuilder
             int team = TeamByName(m.Groups[2].Value); if (team < 0) return;
             string who = Who(m.Groups[1].Value);
             EndCarry(team); Stat(who).Caps++;
-            foreach (var helper in F(team).Run.Distinct()) if (helper != who) Stat(helper).Assists++;
+            Fact(ms, "cap", who, team: team);
+            foreach (var helper in F(team).Run.Distinct()) if (helper != who) { Stat(helper).Assists++; Fact(ms, "assist", helper, team: team); }
             int capTeam = TeamOf(who);
             if (capTeam >= 0 && _match != null) _match.Caps[Key(capTeam)] = (_match.Caps.TryGetValue(Key(capTeam), out int n) ? n : 0) + 1;
             _flags.Remove(team);
@@ -425,17 +484,26 @@ sealed class DemoInfoBuilder
             string who = Who(m.Groups[1].Value); var s = Stat(who);
             s.Returns++;
             // A standoff return: the returner's team holds the other flag at the same moment.
-            if (_flags.Any(kv => kv.Key != team && kv.Value.State == 1 && kv.Value.Carrier != null && TeamOf(kv.Value.Carrier) == team)) s.StandoffReturns++;
+            bool standoff = _flags.Any(kv => kv.Key != team && kv.Value.State == 1 && kv.Value.Carrier != null && TeamOf(kv.Value.Carrier) == team);
+            if (standoff) s.StandoffReturns++;
+            Fact(ms, "return", who, team: team, detail: standoff ? "standoff" : null);
             EndCarry(team); _flags.Remove(team);
         }
         else if ((m = Regex.Match(text, @"^The (.+) flag was returned to base")).Success)
         {
-            int team = TeamByName(m.Groups[1].Value); if (team >= 0) { EndCarry(team); _flags.Remove(team); }
+            int team = TeamByName(m.Groups[1].Value); if (team >= 0) { EndCarry(team); _flags.Remove(team); Fact(ms, "flagreset", team: team); }
         }
         else if (text.StartsWith("Your flag was returned to base", StringComparison.Ordinal))
         {
             int team = _stream.Players.TryGetValue(_povId, out var me) ? me.Team : -1;
-            if (team >= 0) { EndCarry(team); _flags.Remove(team); }
+            if (team >= 0) { EndCarry(team); _flags.Remove(team); Fact(ms, "flagreset", team: team); }
+        }
+        // Stock's third auto-return wording (its typo included), sent to the recorder: the other team's flag, known with two teams.
+        else if (text.StartsWith("The enemy flag was returned to thier base", StringComparison.Ordinal))
+        {
+            int mine = _stream.Players.TryGetValue(_povId, out var me) ? me.Team : -1;
+            var others = _stream.Teams.Keys.Where(t => t >= 0 && t != mine).ToList();
+            if (mine >= 0 && others.Count == 1) { EndCarry(others[0]); _flags.Remove(others[0]); Fact(ms, "flagreset", team: others[0]); }
         }
     }
 
@@ -449,7 +517,9 @@ sealed class DemoInfoBuilder
         if ((m = Regex.Match(text, @"^(.+?) took (.+?)(?: from the .+ team)?\.(?:~w\S*)?$")).Success)
         {
             string who = Who(m.Groups[1].Value), flag = m.Groups[2].Value;
-            if (_objFlags.TryGetValue(flag, out var f) && f.Dropped) Stat(who).Pickups++; else Stat(who).Grabs++;
+            bool pickup = _objFlags.TryGetValue(flag, out var f) && f.Dropped;
+            if (pickup) Stat(who).Pickups++; else Stat(who).Grabs++;
+            Fact(ms, pickup ? "pickup" : "grab", who, detail: flag);
             _objFlags[flag] = (false, who, ms);
             return true;
         }
@@ -458,7 +528,8 @@ sealed class DemoInfoBuilder
         {
             string who = Who(m.Groups[1].Value), flag = m.Groups[2].Value;
             EndCarry(flag); Stat(who).Drops++; _lastDrop[who] = ms;
-            if (_lastKill.Remove(who, out var k) && ms - k.Ms <= 1000) Stat(k.Killer).CarrierKills++;
+            Fact(ms, "drop", who, detail: flag);
+            if (_lastKill.Remove(who, out var k) && ms - k.Ms <= 1000) { Stat(k.Killer).CarrierKills++; Fact(ms, "carrierkill", k.Killer, who); }
             _objFlags[flag] = (true, null, ms);
             return true;
         }
@@ -466,13 +537,14 @@ sealed class DemoInfoBuilder
         {
             string who = Who(m.Groups[1].Value), flag = m.Groups[2].Value;
             EndCarry(flag); Stat(who).Caps++; _objFlags.Remove(flag);
-            OnObjective(TeamOf(who));
+            Fact(ms, "cap", who, detail: flag);
+            TallyObjective(TeamOf(who));
             return true;
         }
         // "... was not put in a flag stand in time!", "You didn't get <flag> to a flag stand in time!" (flag-original.cs)
         if (text.Contains("returned to its initial position", StringComparison.Ordinal) || text.Contains("a flag stand in time", StringComparison.Ordinal))
         {
-            foreach (var flag in _objFlags.Keys.Where(f => text.Contains(f, StringComparison.Ordinal)).ToList()) { EndCarry(flag); _objFlags.Remove(flag); }
+            foreach (var flag in _objFlags.Keys.Where(f => text.Contains(f, StringComparison.Ordinal)).ToList()) { EndCarry(flag); _objFlags.Remove(flag); Fact(ms, "flagreset", detail: flag); }
             return true;
         }
         return false;
@@ -490,6 +562,9 @@ sealed class DemoInfoBuilder
             _info.TeamNames.Add(_stream.Teams.TryGetValue(t, out var ti) && !string.IsNullOrWhiteSpace(ti.Name) ? ti.Name : $"Team {t}");
         _info.Players = _seen.Values.OrderBy(p => p.Teams.Max()).ThenBy(p => p.Name, StringComparer.OrdinalIgnoreCase).ToList();
         _info.StatsHtml = DemoStatsPage.Html(_info);
+        // A late-paired kill (OnOtherKill) is logged after later events: stable sort by time.
+        _info.Events = _events.Select(e => e.Event with { Match = _matchIndex.TryGetValue(e.Seq, out int i) ? i : null })
+            .OrderBy(e => e.Ms).ToList();
         return _info;
     }
 }

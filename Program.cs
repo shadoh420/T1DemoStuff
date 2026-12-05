@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -10,6 +11,11 @@ using Microsoft.AspNetCore.Hosting.Server.Features;
 if (args.Length == 2 && args[0] == "--index")
 {
     Console.WriteLine(JsonSerializer.Serialize(DemoIndex.Read(File.ReadAllBytes(args[1]))));
+    return;
+}
+if (args.Length == 2 && args[0] == "--facts")
+{
+    Console.WriteLine(DemoFacts.Json(File.ReadAllBytes(args[1])));
     return;
 }
 if (args.Length == 3 && args[0] == "--stats")
@@ -402,6 +408,30 @@ static async Task<byte[]> RecordingBody(HttpRequest req)
         data.Write(block, 0, n);
     }
     return data.ToArray();
+}
+
+// --facts: what the stats pipeline keeps of a recording, so the recording itself can be deleted.
+static class DemoFacts
+{
+    public const int Schema = 1;
+    static readonly JsonSerializerOptions Options = new() { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull };
+
+    public static string Json(byte[] bytes)
+    {
+        var index = DemoIndex.Read(bytes);
+        var i = index.Info;
+        return JsonSerializer.Serialize(new
+        {
+            Schema,
+            // Version plus the commit it was built from, to tell which facts a parser fix should rebuild.
+            Parser = typeof(DemoFacts).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion,
+            Sha256 = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(),
+            Bytes = bytes.Length,
+            index.Version, index.Duration, index.Packets, index.Decoded, index.Warning,
+            i.RecordingFormat, i.ServerVersion, i.Host, i.Mods, i.ServerText, i.ModInfo, i.Recorder,
+            i.TeamNames, i.Missions, i.Players, i.Matches, i.Events, i.Messages,
+        }, Options);
+    }
 }
 
 sealed class RenderJob

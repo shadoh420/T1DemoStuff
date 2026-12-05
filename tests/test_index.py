@@ -183,13 +183,13 @@ def scene_and_wire_packets():
     return packets
 
 
-def run_index(recording_bytes):
+def run_index(recording_bytes, mode="--index"):
     project = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory() as folder:
         rec = Path(folder) / "test.rec"
         rec.write_bytes(recording_bytes)
         return json.loads(subprocess.check_output(
-            ["dotnet", str(project / "bin/Release/net8.0/T1DemoStudio.dll"), "--index", str(rec)]))
+            ["dotnet", str(project / "bin/Release/net8.0/T1DemoStudio.dll"), mode, str(rec)]))
 
 
 class IndexTest(unittest.TestCase):
@@ -582,6 +582,62 @@ class IndexTest(unittest.TestCase):
         kinds = sorted(a["Kind"] for a in result["Scene"]["Actors"])
         self.assertEqual(kinds, ["Player", "Projectile"])
         self.assertIn("«sigh»", result["Marks"][0]["Text"])
+
+    def test_facts_events_replay_to_the_sheet(self):
+        # A CTF run as server messages; the recorder is Ada (slot 2048), so "the enemy flag" is Blue's
+        def roster(players):
+            w = BitWriter()
+            w.u(0, 2); w.flag(True)
+            for slot, name, team in players:  # PlayerAdd (1099)
+                w.flag(True); w.flag(False); w.u(1099 - 1024, 7); w.u(slot, 32); w.flag(False)
+                w.string(name); w.string("base"); w.string("female1"); w.u(0, 1); w.u(0, 32); w.flag(True); w.u(team, 3)
+            w.flag(False); w.flag(False); w.flag(False)
+            return w.to_bytes()
+
+        w = BitWriter()
+        w.u(0, 2); w.flag(True)
+        for team, name in enumerate(["Red", "Blue"]):  # TeamAdd (1103)
+            w.flag(True); w.flag(False); w.u(1103 - 1024, 7); w.u(0, 32); w.u(team, 32); w.string(name); w.string("base")
+        w.flag(False); w.flag(False); w.flag(False)
+        packets = [w.to_bytes(), roster([(2048, "Ada", 0), (2049, "Bea", 1), (2050, "Cy", 0)])]
+        lines = [(0, "Ada took the Blue flag!~wflag1.wav"), (0, "Bea blasts Ada with a well-placed disc."),
+                 (0, "Ada dropped the Blue flag!"), (0, "Cy took the Blue flag!"), (0, "Cy captured the Blue flag!"),
+                 (0, "Cy took the Blue flag!"), (0, "Cy dropped the Blue flag!"),
+                 (0, "The enemy flag was returned to thier base."), (0, "Ada took the Blue flag!"), (5, "Welcome to the server")]
+        for sender, text in lines:
+            s = BitWriter()
+            s.u(0, 2); s.flag(True)
+            s.flag(True); s.flag(False); s.u(1107 - 1024, 7); s.u(sender, 12); s.u(0 if sender == 0 else 1, 5); s.string(text)
+            s.flag(False); s.flag(False); s.flag(False)
+            packets.append(s.to_bytes())
+        packets.append(roster([(2050, "Cyrus", 0)]))
+        recording = bytearray(struct.pack("<II", 2048, 0))
+        for index, packet in enumerate(packets, 1):
+            recording.extend(struct.pack("<IBH", 100 * index, 255, len(packet)) + packet)
+        recording.extend(struct.pack("<I", 0xffffffff))
+
+        facts = run_index(recording, "--facts")
+        self.assertEqual(facts["Schema"], 1)
+        self.assertEqual(len(facts["Sha256"]), 64)
+        self.assertNotIn("Events", run_index(recording)["Info"])  # the page's index is unchanged
+        sheet = {p["Name"]: p for p in facts["Matches"][0]["Players"]}
+        keys = {"kill": "Kills", "grab": "Grabs", "pickup": "Pickups", "drop": "Drops", "cap": "Caps",
+                "assist": "Assists", "carrierkill": "CarrierKills"}
+        replay = {}
+        for e in facts["Events"]:
+            if e.get("Match") == 0 and e["Type"] in keys:
+                replay[(e["Player"], keys[e["Type"]])] = replay.get((e["Player"], keys[e["Type"]]), 0) + 1
+        for name, p in sheet.items():
+            for key in keys.values():
+                self.assertEqual(p[key], replay.get((name, key), 0), (name, key))
+        # The "thier base" auto-return resets Blue's flag, so Ada's last take is a grab, not a pickup
+        self.assertEqual((sheet["Ada"]["Grabs"], sheet["Ada"]["Pickups"], sheet["Bea"]["CarrierKills"]), (2, 0, 1))
+        self.assertIn({"Type": "flagreset", "Team": 1}, [{k: e[k] for k in ("Type", "Team")} for e in facts["Events"] if e["Type"] == "flagreset"])
+        self.assertTrue(any(e["Type"] == "rename" and e["Player"] == "Cyrus" and e["Other"] == "Cy" and e["Client"] == 2050
+                            for e in facts["Events"]))
+        msgs = [(m["From"], m["Text"]) for m in facts["Messages"]]
+        self.assertIn((0, "Ada took the Blue flag!~wflag1.wav"), msgs)
+        self.assertIn((5, "Welcome to the server"), msgs)
 
 
 if __name__ == "__main__":
