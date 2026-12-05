@@ -454,9 +454,11 @@
     const seqCount = dv.getUint32(p, true); p += 4;
     const td = new TextDecoder();
     const sequences = new Map();
+    const seqNames = []; // by DTS sequence number, as a ghost's threads name them
     for (let s = 0; s < seqCount; s++) {
       const len = dv.getUint16(p, true); p += 2;
       const name = td.decode(new Uint8Array(buf, p, len)).toLowerCase(); p += len;
+      seqNames.push(name);
       const duration = dv.getFloat32(p, true); p += 4;
       const cyclic = dv.getUint8(p) === 1; p += 1;
       const frameCount = dv.getUint16(p, true); p += 2;
@@ -464,7 +466,7 @@
       for (let f = 0; f < frameCount; f++) frames.push(readF(n));
       if (!sequences.has(name)) sequences.set(name, { name, duration, cyclic, frames });
     }
-    return { parts, nodes, rest, sequences, scratch: new Float32Array(n) };
+    return { parts, nodes, rest, sequences, seqNames, scratch: new Float32Array(n) };
   }
 
   // Optional "MRF1" block: whole-mesh frames of a cel-animated DTS (jet flames). Returns frame timing.
@@ -2057,6 +2059,13 @@
       const nodes = this._firstPersonNodes(this._armorMesh(shape)?.anim, pitch, crouching);
       if (!nodes) return [x, y, z + fallbackH];
       return add([x, y, z], mat3Apply(tribesEulerMat3(0, 0, yaw), nodes.eye));
+    }
+
+    // A loaded shape's DTS sequence name by number (null until the shape has loaded): sequence sounds need it.
+    shapeSequenceName(shape, index) {
+      const k = (shape || '').toLowerCase();
+      const m = this._shapes.get(k) || this._shapes.get(k + '.dts');
+      return m?.anim?.seqNames[index] ?? null;
     }
 
     _armorMesh(shape) {

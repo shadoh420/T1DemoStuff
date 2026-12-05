@@ -185,7 +185,8 @@ app.MapPost("/api/render/start", async (HttpRequest req) => {
                     string file = item.TryGetProperty("file", out var fv) ? fv.GetString() : null;
                     float gain = item.TryGetProperty("gain", out var gv) && gv.TryGetSingle(out var gf) ? gf : 0.8f;
                     float pan = item.TryGetProperty("pan", out var pv) && pv.TryGetSingle(out var pf) ? pf : 0f;
-                    if (!string.IsNullOrEmpty(file)) cues.Add(new AudioCueMix(t, file, gain, pan));
+                    double dur = item.TryGetProperty("dur", out var uv) && uv.TryGetDouble(out var ud) ? ud : 0;
+                    if (!string.IsNullOrEmpty(file)) cues.Add(new AudioCueMix(t, file, gain, pan, dur));
                 }
                 if (cues.Count > 0)
                     hasAudio = await assets.BuildExportAudioWavAsync(ffmpeg, audioWav, duration, cues, req.HttpContext.RequestAborted);
