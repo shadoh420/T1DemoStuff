@@ -387,9 +387,10 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
             public bool[] RigidVisible { get; private set; }
             public int RigidPartCount => RigidParts()?.Length ?? 0;
 
-            private int[] RigidParts()
+            private int[] RigidParts(bool allowMultiFrame = false)
             {
-                if (_rigidParts != null) return _rigidParts.Length == 0 && Triangles.Length > 0 ? null : _rigidParts;
+                if (_rigidParts != null && !allowMultiFrame) return _rigidParts.Length == 0 && Triangles.Length > 0 ? null : _rigidParts;
+                if (_rigidParts != null && _rigidParts.Length > 0) return _rigidParts;
                 var parts = new List<int>();
                 foreach (int objectIndex in _plan.Detail.ObjectIndices)
                 {
@@ -397,7 +398,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
                     if (obj.MeshIndex < 0) continue;
                     var mesh = _plan.Shape.Meshes[obj.MeshIndex];
                     int textureFrames = mesh.TextureVerticesPerFrame > 0 ? mesh.TextureVertices.Count / mesh.TextureVerticesPerFrame : 1;
-                    if (mesh.Frames.Count > 1 || textureFrames > 1) { _rigidParts = Array.Empty<int>(); return null; }
+                    if (!allowMultiFrame && (mesh.Frames.Count > 1 || textureFrames > 1)) { _rigidParts = Array.Empty<int>(); return null; }
                     parts.Add(objectIndex);
                 }
                 _rigidParts = parts.ToArray();
@@ -406,6 +407,9 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
                 RigidVisible = new bool[_rigidParts.Length];
                 return _rigidParts;
             }
+
+            /// <summary>Allows rigid node/bone sampling using frame 0 even when a part also carries cel/texture frames (e.g. plasma.dts, repairgun.dts).</summary>
+            public bool EnableRigidPose(bool allowMultiFrame = true) => RigidParts(allowMultiFrame) != null && _rigidParts.Length > 0;
 
             /// <summary>
             /// The bind data for every Triangles corner, in Sample's corner order (face vertex 2, 1, 0):

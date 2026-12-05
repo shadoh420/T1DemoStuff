@@ -792,7 +792,8 @@ sealed class TribesGameFiles
         // keyframes as per-part matrices so the browser can play run/jet/fire/spin/death animations.
         // Only the jet flames play cel frames in the viewer; other shapes keep the static default geometry.
         bool celFlame = Path.GetFileName(normalized).EndsWith("flame.dts", StringComparison.OrdinalIgnoreCase);
-        byte[] animated = TryBuildAnimatedShapeBinary(plan, matInfo) ?? (celFlame ? TryBuildMorphShapeBinary(plan, matInfo) : null);
+        byte[] animated = (celFlame ? TryBuildMorphShapeBinary(plan, matInfo) : null)
+            ?? TryBuildAnimatedShapeBinary(plan, matInfo, allowMultiFrame: !celFlame);
         if (animated != null)
         {
             _meshCache[cacheKey] = animated;
@@ -913,12 +914,13 @@ sealed class TribesGameFiles
     // A pose is (partCount + nodeCount) * 12 f32: part matrices then node matrices, each with rows
     // [M00 M01 M02 X][M10 M11 M12 Y][M20 M21 M22 Z]; hidden parts are all zero.
     static byte[] TryBuildAnimatedShapeBinary(TribesShapeRenderPlan plan,
-        Dictionary<int, (string Path, byte Flags, bool Skip)> matInfo)
+        Dictionary<int, (string Path, byte Flags, bool Skip)> matInfo, bool allowMultiFrame = false)
     {
         var shapePlan = plan.Shape;
         var shape = shapePlan.Shape;
         if (shape.Sequences.Count == 0) return null;
         if (!TribesShapeStaticMeshBuilder.PositionSampler.TryCreate(shapePlan, out var sampler, out _)) return null;
+        if (allowMultiFrame) sampler.EnableRigidPose(allowMultiFrame: true);
         if (!sampler.SupportsRigidPose || sampler.RigidPartCount == 0 || sampler.RigidPartCount > MaxAnimatedParts) return null;
         int parts = sampler.RigidPartCount;
         var tris = (TribesShapeStaticTriangle[])sampler.Triangles.Clone();
