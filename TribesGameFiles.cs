@@ -1701,7 +1701,7 @@ sealed class TribesGameFiles
 
         // 2b. A bare voice clip (oops1, taunt10, dsgst1, thanks...) from a message without a sender's pack: male1.
         if (voicePack == null && _audioMounts.TryGetValue("male1", out var m1cat) &&
-            TryFromCatalog(m1cat, new[] { $"male1.w{stem}.wav", $"male1.{stem}.wav" }, out bytes, out mime))
+            TryFromCatalog(m1cat, new[] { $"male1.w{stem}.wav", $"male1.{stem}.wav", $"male1.w{stem}.ogg", $"male1.{stem}.ogg" }, out bytes, out mime))
         {
             _audioCache[clean] = (bytes, mime);
             return true;
