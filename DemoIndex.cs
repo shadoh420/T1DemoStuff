@@ -435,7 +435,9 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                 return pl.Skin;
             return "base";
         }
-        void RecordPlayerSample(TribesGhost g, float x, float y, float z, float yaw, float pitch, int flags)
+        // view: the angles to store when they differ from the server's (the recorder's own view); the server's decide
+        // when a sample is due.
+        void RecordPlayerSample(TribesGhost g, float x, float y, float z, float yaw, float pitch, int flags, (float, float)? view = null)
         {
             if (!Sane(x, y, z)) return;
             ExpandBounds(x, y, z);
@@ -485,7 +487,8 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                 Math.Abs(yaw - tr.LastYaw) > 0.015f || Math.Abs(pitch - tr.LastPitch) > 0.015f;
             if (changed)
             {
-                tr.Actor.Samples.Add(new[] { (double)time, R2(x), R2(y), R2(z), R3(yaw), R3(pitch), (double)flags, (double)weapon, (double)pack });
+                var (sy, sp) = view ?? (yaw, pitch);
+                tr.Actor.Samples.Add(new[] { (double)time, R2(x), R2(y), R2(z), R3(sy), R3(sp), (double)flags, (double)weapon, (double)pack });
                 tr.LastX = x; tr.LastY = y; tr.LastZ = z; tr.LastYaw = yaw; tr.LastPitch = pitch;
                 tr.LastFlags = flags; tr.LastWeapon = weapon; tr.LastPack = pack; tr.LastMs = time; tr.HasSample = true;
             }
@@ -658,6 +661,31 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
         var removedActors = new List<TribesGhost>();
         double[] lastControl = null;
 
+        // The recorder saw its own view ahead of the server: the client adds the recorded moves the server has not
+        // acknowledged yet (rot.z += turnRot; viewPitch += pitch, clamped to ±88°). The server's acknowledged yaw is
+        // the moves' running sum (measured to 1e-6 rad on 1.11, 1.40 and 1.41 recordings), so without them the
+        // camera turns one round trip late. Each move covers the 32 ms tick from its time and turns across it.
+        // The acknowledgement counts moves from 1 in Format 1.0/1.1 and from 0 in Format 1.2 (measured).
+        int moveSeqBase = rec.VersionMinor >= 2 ? 0 : 1;
+        var anchors = new List<(uint T, int Ghost, int FirstMove, float Yaw, float Pitch)>();
+        var anchorTimes = new List<uint>();
+        var moveTimes = rec.Moves.ConvertAll(m => m.TimeMs);
+        const float MaxViewPitch = (float)(88 * Math.PI / 180);
+        (float Yaw, float Pitch) PredictView((uint T, int Ghost, int FirstMove, float Yaw, float Pitch) a, double t)
+        {
+            float yaw = a.Yaw, pitch = a.Pitch;
+            // At most one second of unacknowledged moves: more means the acknowledgement is not for these moves.
+            for (int i = Math.Max(0, a.FirstMove); a.FirstMove >= 0 && i < rec.Moves.Count && i - a.FirstMove < 32; i++)
+            {
+                var m = rec.Moves[i];
+                if (m.TimeMs > t) break;
+                float f = (float)Math.Min(1.0, (t - m.TimeMs) / 32.0);
+                yaw += m.Turn * f;
+                pitch = Math.Clamp(pitch + m.Pitch * f, -MaxViewPitch, MaxViewPitch);
+            }
+            return (yaw, pitch);
+        }
+
         foreach (var packet in rec.Packets)
         {
             // Never backwards: a resync after damage may land up to 5 s back, and every elapsed time here is unsigned.
@@ -682,6 +710,15 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                 continue;
             }
             count++;
+            {
+                var pcs = stream.PlayerControl;
+                bool player = stream.ControlGhost >= 0 && stream.ControlGhost < stream.Ghosts.Length &&
+                              stream.Ghosts[stream.ControlGhost]?.Player != null && pcs is { HasPosition: true };
+                var an = player
+                    ? (time, stream.ControlGhost, stream.LastMoveAck >= 0 ? stream.LastMoveAck + 1 - moveSeqBase : -1, pcs.Yaw, pcs.Pitch)
+                    : (time, -1, -1, 0f, 0f);
+                if (anchors.Count == 0 || anchors[^1] with { T = time } != an) { anchors.Add(an); anchorTimes.Add(time); }
+            }
             info.Sync(time);
             SyncMissionReset();
             while (pairedDeaths < deathMarks.Count && marks[deathMarks[pairedDeaths].Index].Ms + 600 < time) PairDeath(deathMarks[pairedDeaths++]);
@@ -779,7 +816,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                         curContact = lpc.Contact; curJetting = lpc.Jetting;
                         hasLocalVel = true; localVz = lpc.VZ;
                         int flags = (g.Player.Dead ? 1 : 0) | (lpc.Jetting ? 2 : 0) | (lpc.Crouching ? 4 : 0) | (lpc.Contact ? 8 : 0);
-                        RecordPlayerSample(g, lpc.X, lpc.Y, lpc.Z, lpc.Yaw, lpc.Pitch, flags);
+                        RecordPlayerSample(g, lpc.X, lpc.Y, lpc.Z, lpc.Yaw, lpc.Pitch, flags, PredictView(anchors[^1], time));
                     }
                     else if (g.Player.MountGhost >= 0 && g.Player.MountGhost < stream.Ghosts.Length &&
                              stream.Ghosts[g.Player.MountGhost] is { } mount)
@@ -1258,9 +1295,11 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                 var cg = stream.Ghosts[stream.ControlGhost];
                 double[] ctrlSample = null;
                 double[] hudSample = null;
+                (float Yaw, float Pitch)? view = null;
                 if (cg?.Player != null && stream.PlayerControl is { HasPosition: true } pc && Sane(pc.X, pc.Y, pc.Z))
                 {
                     ExpandBounds(pc.X, pc.Y, pc.Z);
+                    view = PredictView(anchors[^1], time);
                     ctrlSample = new[] { (double)time, 0.0, stream.ControlGhost, R2(pc.X), R2(pc.Y), R2(pc.Z), R3(pc.Yaw), R3(pc.Pitch), -1.0, 0.0 };
                     float maxE = cg.DataBlock >= 0 && stream.Armors.TryGetValue(cg.DataBlock, out var arm) && arm.MaxEnergy > 1f ? arm.MaxEnergy : 60f;
                     double health = Math.Clamp(1.0 - cg.Player.Damage, 0.0, 1.0);
@@ -1299,7 +1338,18 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                         Math.Abs(ctrlSample[3] - lastControl[3]) + Math.Abs(ctrlSample[4] - lastControl[4]) + Math.Abs(ctrlSample[5] - lastControl[5]) > 0.05 ||
                         Math.Abs(ctrlSample[6] - lastControl[6]) > 0.015 || Math.Abs(ctrlSample[7] - lastControl[7]) > 0.015 ||
                         Math.Abs(ctrlSample[9] - lastControl[9]) > 0.1;
-                    if (diff) { controls.Add(ctrlSample); lastControl = ctrlSample; }
+                    if (diff)
+                    {
+                        // The server's angles decide when a sample is due (the moves between packets are added
+                        // after this loop); the sample shows the recorder's view.
+                        lastControl = ctrlSample;
+                        if (view is { } v)
+                        {
+                            ctrlSample = (double[])ctrlSample.Clone();
+                            ctrlSample[6] = R3(v.Yaw); ctrlSample[7] = R3(v.Pitch);
+                        }
+                        controls.Add(ctrlSample);
+                    }
                 }
                 if (hudSample != null)
                 {
@@ -1323,6 +1373,47 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                 route.Add(new(time, rvc.X, rvc.Y, rvc.Z, stream.ControlGhost));
         }
         while (pairedDeaths < deathMarks.Count) PairDeath(deathMarks[pairedDeaths++]);
+
+        // The recorder's camera turns on every tick, not only when a packet arrives: between two player control
+        // samples, add one at each tick end where a recorded move turns the view. Position moves between them only
+        // where the viewer would move it (sampleControl in renderer3d.js); otherwise it holds.
+        if (moveTimes.Count > 0 && controls.Count > 1)
+        {
+            var dense = new List<double[]>(controls.Count);
+            for (int i = 0; i < controls.Count; i++)
+            {
+                var a = controls[i];
+                dense.Add(a);
+                if (a[1] != 0 || i + 1 == controls.Count) continue;
+                var b = controls[i + 1];
+                bool glide = b[1] == a[1] && b[2] == a[2] && b[8] == a[8] && b[0] - a[0] <= 250 &&
+                    Math.Sqrt((b[3] - a[3]) * (b[3] - a[3]) + (b[4] - a[4]) * (b[4] - a[4]) + (b[5] - a[5]) * (b[5] - a[5])) < 25;
+                int k = moveTimes.BinarySearch((uint)Math.Max(0, a[0] - 31));
+                if (k < 0) k = ~k;
+                while (k > 0 && moveTimes[k - 1] + 32 > a[0]) k--;
+                for (; k < moveTimes.Count && moveTimes[k] + 32 < b[0]; k++)
+                {
+                    var m = rec.Moves[k];
+                    bool turning = m.Turn != 0 || m.Pitch != 0 ||
+                        (k + 1 < rec.Moves.Count && (rec.Moves[k + 1].Turn != 0 || rec.Moves[k + 1].Pitch != 0));
+                    if (!turning) continue;
+                    double te = moveTimes[k] + 32.0;
+                    int ai = anchorTimes.BinarySearch((uint)te);
+                    if (ai < 0) ai = ~ai - 1;
+                    if (ai < 0 || anchors[ai].Ghost != (int)a[2]) continue;
+                    var view = PredictView(anchors[ai], te);
+                    double f = glide ? (te - a[0]) / (b[0] - a[0]) : 0;
+                    var s = (double[])a.Clone();
+                    s[0] = te;
+                    s[3] = R2(a[3] + (b[3] - a[3]) * f); s[4] = R2(a[4] + (b[4] - a[4]) * f); s[5] = R2(a[5] + (b[5] - a[5]) * f);
+                    s[6] = R3(view.Yaw); s[7] = R3(view.Pitch);
+                    dense.Add(s);
+                }
+            }
+            controls.Clear();
+            controls.AddRange(dense);
+        }
+
         bool firing = false;
         foreach (var move in rec.Moves)
         {
