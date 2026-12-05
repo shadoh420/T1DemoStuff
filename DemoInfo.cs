@@ -82,6 +82,7 @@ sealed class DemoInfo
     // For --facts only (not in the index the page loads).
     [JsonIgnore] public List<FactEvent> Events { get; set; } = new();
     [JsonIgnore] public List<FactMessage> Messages { get; set; } = new();
+    [JsonIgnore] public List<FactPrint> Prints { get; set; } = new();
 }
 
 // One counted fact, in time order: what the stat sheet tallied and when. Match is the index into Matches of the
@@ -95,6 +96,9 @@ record FactEvent(uint Ms, int? Match, string Type, string Player = null, string 
 // A server message (types 0 and 1) as received, sender slot and ~w sound suffix included: lets stats be rebuilt
 // when the wording rules improve, without the recording.
 record FactMessage(uint Ms, int From, int Type, string Text);
+// A centre ("cp") or bottom ("bp") print as received, formatting tags included: some mods announce only there
+// (Team Rabbit's grabs, Arena's rounds).
+record FactPrint(uint Ms, string Kind, string Text);
 
 // A death message: Kind is Kill, TeamKill, Suicide or Death (no killer).
 record DeathMessage(string Kind, string Category, string Killer, string Victim);
@@ -304,9 +308,10 @@ sealed class DemoInfoBuilder
     }
 
     // A centre/bottom print: "Mission: <name> Mission Type: <type>".
-    public void OnNotice(uint ms, string text)
+    public void OnNotice(uint ms, string kind, string text)
     {
         Sync(ms);
+        _info.Prints.Add(new FactPrint(ms, kind, text));
         var m = Regex.Match(Regex.Replace(text, "<[^>]*>", ""), @"Mission:\s*(.+?)\s+Mission Type:\s*([^\n]+)");
         if (m.Success) SetMission(m.Groups[1].Value.Trim(), m.Groups[2].Value.Trim());
     }

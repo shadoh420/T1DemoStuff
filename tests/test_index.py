@@ -668,6 +668,8 @@ class IndexTest(unittest.TestCase):
             s.flag(False); s.flag(False); s.flag(False)
             packets.append(s.to_bytes())
         packets.append(roster([(2050, "Cyrus", 0)]))
+        packets.append(message_packet(("cp", "<jc><f1>Ada\n\nFlag bonus:  **** Daunting Grab ****", "4")))
+        packets.append(message_packet(("BP", "<jc>Your score: 3 points", "2")))
         recording = bytearray(struct.pack("<II", 2048, 0))
         for index, packet in enumerate(packets, 1):
             recording.extend(struct.pack("<IBH", 100 * index, 255, len(packet)) + packet)
@@ -695,6 +697,8 @@ class IndexTest(unittest.TestCase):
         msgs = [(m["From"], m["Text"]) for m in facts["Messages"]]
         self.assertIn((0, "Ada took the Blue flag!~wflag1.wav"), msgs)
         self.assertIn((5, "Welcome to the server"), msgs)
+        self.assertEqual([(p["Kind"], p["Text"]) for p in facts["Prints"]],
+                         [("cp", "<jc><f1>Ada\n\nFlag bonus:  **** Daunting Grab ****"), ("bp", "<jc>Your score: 3 points")])
 
 
 if __name__ == "__main__":

@@ -429,7 +429,7 @@ static class DemoFacts
             Bytes = bytes.Length,
             index.Version, index.Duration, index.Packets, index.Decoded, index.Warning,
             i.RecordingFormat, i.ServerVersion, i.Host, i.Mods, i.ServerText, i.ModInfo, i.Recorder,
-            i.TeamNames, i.Missions, i.Players, i.Matches, i.Events, i.Messages,
+            i.TeamNames, i.Missions, i.Players, i.Matches, i.Events, i.Messages, i.Prints,
         }, Options);
     }
 }

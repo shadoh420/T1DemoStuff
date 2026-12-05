@@ -732,7 +732,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
             {
                 case "minfo": case "missionname": marks.Add(new(time, "Mission", call[1])); break;
                 case "bp": case "cp":
-                    marks.Add(new(time, "Notice", call[1])); info.OnNotice(time, call[1]);
+                    marks.Add(new(time, "Notice", call[1])); info.OnNotice(time, call[0].ToLowerInvariant(), call[1]);
                     RoundWin(Regex.Replace(call[1], "<[^>]*>", "").Trim());
                     break;
                 case "midairdisc" when call.Length >= 3: marks.Add(new(time, "Midair", $"Disc: {from} → {to}", -1, -1, IsPovName(from) || IsPovName(to))); break;
