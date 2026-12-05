@@ -505,7 +505,8 @@
       } else {
         src.connect(g); g.connect(master);
       }
-      src.start(c.t);
+      if (c.dur > 0) { src.loop = true; src.start(c.t); src.stop(c.t + c.dur); }
+      else src.start(c.t);
     }
 
     return await octx.startRendering();

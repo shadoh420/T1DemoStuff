@@ -10,6 +10,7 @@ const video = el('video'), canvas = el('route'), ctx = canvas.getContext('2d');
 const glCanvas = el('viewport3d'), hudCanvas = el('overlay3d');
 const renderer3d = new ReplayRenderer3D(glCanvas, hudCanvas);
 const audio = new ReplayAudioEngine(key);
+audio.sequenceName = (shape, index) => renderer3d.shapeSequenceName(shape, index);
 
 function say(message, error = false) {
   el('status').textContent = message;

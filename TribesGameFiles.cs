@@ -6,7 +6,8 @@ using System.Text;
 using System.Text.RegularExpressions;
 using ArenaPrototype.MapCompatibility.Tribes.Formats;
 
-record AudioCueMix(double TimeSec, string File, float Gain, float Pan);
+// DurSec > 0: a loop, the sound repeated for that long.
+record AudioCueMix(double TimeSec, string File, float Gain, float Pan, double DurSec = 0);
 record HudFontInfo(int Height, int CellWidth, int Flags, int Baseline, int Spacing, Dictionary<int, int[]> Glyphs);
 
 sealed class TribesGameFiles
@@ -1789,7 +1790,8 @@ sealed class TribesGameFiles
             int startFrame = (int)Math.Round(cue.TimeSec * rate);
             int srcStart = startFrame < 0 ? -startFrame : 0;
             int dstStart = Math.Max(0, startFrame);
-            int len = Math.Min(samples.Length - srcStart, totalFrames - dstStart);
+            int srcLen = cue.DurSec > 0 ? (int)Math.Min(cue.DurSec * rate, totalFrames) : samples.Length;
+            int len = Math.Min(srcLen - srcStart, totalFrames - dstStart);
             if (len <= 0) continue;
             float pan = Math.Clamp(cue.Pan, -1f, 1f);
             float gain = Math.Clamp(cue.Gain, 0f, 1.5f);
@@ -1797,7 +1799,7 @@ sealed class TribesGameFiles
             float rg = gain * MathF.Sqrt(0.5f * (1f + pan)) / 32768f;
             for (int i = 0; i < len; i++)
             {
-                float s = samples[srcStart + i];
+                float s = samples[(srcStart + i) % samples.Length];
                 int di = (dstStart + i) * 2;
                 mix[di] += s * lg;
                 mix[di + 1] += s * rg;

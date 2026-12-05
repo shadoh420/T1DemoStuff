@@ -18,6 +18,40 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
         public bool Truncated;
         public readonly List<(int Offset, int Length)> Damage = new List<(int, int)>();
 
+        // 1.50 ("Modern Client") recordings: a block after major/minor, as the Modern Client writes it:
+        // BYTE revision, BYTE schema, UInt32 negotiated capabilities, BYTE tick ms, BYTE snapshot ms.
+        public bool HasModernHeader;
+        public byte ModernRevision, ModernSchema, TickMs, SnapshotMs;
+        public uint NegotiatedCaps;
+
+        // Capability bits that change the packets' encoding. Bit 5 (lag compensation) is host-only and has no codec.
+        static readonly string[] CapNames =
+        {
+            null, "PRECISION_ANGLES", "ITEM_SNAPSHOTS", null, "CLOCK_SYNC", "LAG_COMPENSATION", "SHOT_FEEDBACK",
+            "SUBTICK_FIRE", null, "PROJ_SHOT_TAG", "PREDICTED_SHOT", "PLAYER_SNAPSHOTS", null, null, "INTERIOR_SCALE",
+        };
+        const uint HostOnlyCaps = 1u << 5;
+
+        void ReadModernHeader(BinaryReader s)
+        {
+            ModernRevision = s.ReadByte(); ModernSchema = s.ReadByte();
+            NegotiatedCaps = s.ReadUInt32();
+            TickMs = s.ReadByte(); SnapshotMs = s.ReadByte();
+            HasModernHeader = true;
+            // Refused as the Modern Client's own reader does: anything else is a format this parser doesn't know.
+            if (ModernRevision != 1 || ModernSchema != 1)
+                throw new InvalidDataException($"This 1.50 recording has header revision {ModernRevision}, schema {ModernSchema}; only 1/1 can be read.");
+            uint unsupported = NegotiatedCaps & ~HostOnlyCaps;
+            if (unsupported != 0)
+            {
+                var names = new List<string>();
+                for (int bit = 0; bit < 32; bit++)
+                    if ((unsupported & (1u << bit)) != 0)
+                        names.Add(bit < CapNames.Length && CapNames[bit] != null ? CapNames[bit] : "bit " + bit);
+                throw new InvalidDataException("This 1.50 recording uses Modern Client encodings that can't be read yet: " + string.Join(", ", names) + ".");
+            }
+        }
+
         public static TribesRecording Parse(byte[] bytes)
         {
             var rec = new TribesRecording();
@@ -31,6 +65,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                     rec.VersionMajor = s.ReadByte();
                     rec.VersionMinor = s.ReadByte();
                     stream &= 0x7fffffffu;
+                    if (rec.VersionMajor == 1 && rec.VersionMinor == 50) rec.ReadModernHeader(s);
                 }
                 rec.StreamId = stream;
                 long lastTime = -1; // no record yet: any start time is plausible

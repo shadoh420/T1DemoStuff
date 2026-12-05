@@ -25,6 +25,9 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
         public int DamageState;
         public float DamageLevel;
         public int PoseVersion;
+        // Turret: fire count, state, fire-sound flag. Moveable (door, elevator): state, blocked.
+        public int FireCount = -1, MachineState = -1;
+        public bool FireSound, Blocked;
 
         public TribesPlayerState Player;
         public TribesProjectileState Projectile;

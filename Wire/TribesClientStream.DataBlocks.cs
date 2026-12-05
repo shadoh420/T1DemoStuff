@@ -54,6 +54,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
         {
             int start = r.Position;
             var f = new Fields(r, this, Trace != null, allowNonFinite: true);
+            _seqSounds = null; _ambientSound = -1;
             try { ReadDataBlockFields(r, f, group, block); }
             catch (TribesDecodeException)
             {
@@ -61,7 +62,12 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                 throw;
             }
             if (f.Shape != null) DataShapes[(group, block)] = f.Shape;
-            Trace?.Invoke($"DB {group}:{(group < GroupNames.Length ? GroupNames[group] : "?")} @{start} bits={r.Position - start}{f}");
+            // A block id resent without the sound (a new mission's datablocks) must not keep the old one.
+            if (_seqSounds != null) ShapeSequenceSounds[(group, block)] = _seqSounds;
+            else ShapeSequenceSounds.Remove((group, block));
+            if (_ambientSound >= 0) ShapeAmbientSounds[(group, block)] = _ambientSound;
+            else ShapeAmbientSounds.Remove((group, block));
+            Trace?.Invoke($"DB {group}:{(group < GroupNames.Length ? GroupNames[group] : "?")}#{block} @{start} bits={r.Position - start}{f}");
         }
 
         public readonly System.Collections.Generic.Dictionary<(int Group, int Block), string> DataShapes =
@@ -75,7 +81,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             switch (group)
             {
                 case GSoundProfile:
-                    f.U("flags", 6); f.UF("volume", 10);
+                    SoundProfileFlags[block] = f.U("flags", 6); f.UF("volume", 10);
                     if (f.Flag("cone.in")) f.UF("in", 10);
                     if (f.Flag("cone.out")) f.UF("out", 10);
                     if (f.Flag("cone.vec")) { f.SignedUF("x", 10); f.SignedUF("y", 10); f.Flag("zneg"); }
@@ -84,7 +90,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                     if (f.Flag("max")) f.F("max");
                     break;
                 case GSound:
-                    SoundNames[block] = Str(f, "wav"); f.UF("priority", 6); f.Block("profile", GSoundProfile);
+                    SoundNames[block] = Str(f, "wav"); f.UF("priority", 6); SoundProfiles[block] = f.Block("profile", GSoundProfile);
                     break;
                 case GDamageSkin:
                     for (int i = 0; i < 10; i++) f.S("bmp" + i);
@@ -161,7 +167,8 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                 case 7:
                     StaticBaseData(f);
                     f.Flag("displace"); f.Flag("blockFwd"); f.Flag("blockBack");
-                    for (int i = 0; i < 4; i++) f.Block("sfx" + i, GSound);
+                    // Stock slots: start, stop, run (a loop), blocked (door1/door2, elevator1/elevator2 + generator hum).
+                    MoverSounds[block] = new[] { f.Block("sfx0", GSound), f.Block("sfx1", GSound), f.Block("sfx2", GSound), f.Block("sfx3", GSound) };
                     f.F("speed");
                     break;
                 case 8:
@@ -196,7 +203,8 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                 case 19:
                     SensorData(f);
                     f.I("projType"); f.I("projData"); f.F("gunRange"); f.F("speed"); f.F("speedModifier"); f.F("fov");
-                    for (int i = 0; i < 4; i++) f.Block("sfx" + i, GSound);
+                    // Stock slots: fire, activate (turretOn), deactivate (turretOff), turn (turretTurn).
+                    TurretSounds[block] = new[] { f.Block("sfx0", GSound), f.Block("sfx1", GSound), f.Block("sfx2", GSound), f.Block("sfx3", GSound) };
                     f.Flag("sustained");
                     break;
                 case GExplosion:
@@ -246,7 +254,22 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
         }
 
         const int AnimCount = 51, FootSoundCount = 15;
-        int _shapeExplosion = -1;
+        int _shapeExplosion = -1, _ambientSound = -1;
+        System.Collections.Generic.List<(string Sequence, int Sound)> _seqSounds;
+
+        public readonly System.Collections.Generic.Dictionary<int, int> SoundProfileFlags = new System.Collections.Generic.Dictionary<int, int>();
+        public readonly System.Collections.Generic.Dictionary<int, int> SoundProfiles = new System.Collections.Generic.Dictionary<int, int>();
+        // A shape's named sequence sounds (the ghost's threads give DTS sequence numbers, so the names are matched
+        // against the shape's own sequence list by the viewer), and a static shape's ambient sound, per (group, block).
+        public readonly System.Collections.Generic.Dictionary<(int Group, int Block), System.Collections.Generic.List<(string Sequence, int Sound)>> ShapeSequenceSounds =
+            new System.Collections.Generic.Dictionary<(int, int), System.Collections.Generic.List<(string, int)>>();
+        public readonly System.Collections.Generic.Dictionary<(int Group, int Block), int> ShapeAmbientSounds = new System.Collections.Generic.Dictionary<(int, int), int>();
+        public readonly System.Collections.Generic.Dictionary<int, int[]> MoverSounds = new System.Collections.Generic.Dictionary<int, int[]>();
+        public readonly System.Collections.Generic.Dictionary<int, int[]> TurretSounds = new System.Collections.Generic.Dictionary<int, int[]>();
+
+        // Profile flag 2 is the loop bit in stock data (thrust, generator, machinegun, elf_fire, turret_whir).
+        public bool SoundLoops(int soundBlock) =>
+            SoundProfiles.TryGetValue(soundBlock, out int p) && SoundProfileFlags.TryGetValue(p, out int fl) && (fl & 2) != 0;
 
         void GameBaseData(Fields f) { f.SI("mapFilter", 8); f.S("mapIcon"); f.S("description"); if (VersionMinor >= 2) f.S("v12"); }
 
@@ -257,7 +280,12 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             _shapeExplosion = f.Block("explosion", GExplosion); f.Block("damageSkin", GDamageSkin); f.I("debris");
             float maxEnergy = f.F("maxEnergy");
             for (int i = 0; i < 16; i++)
-                if (f.Flag("seq" + i)) { f.S("seq"); f.Block("sound", GSound); }
+                if (f.Flag("seq" + i))
+                {
+                    string seq = Str(f, "seq");
+                    int snd = f.Block("sound", GSound);
+                    if (snd >= 0) (_seqSounds ??= new System.Collections.Generic.List<(string, int)>()).Add((seq.ToLowerInvariant(), snd));
+                }
             f.Flag("perspective");
             return maxEnergy;
         }
@@ -265,7 +293,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
         bool StaticBaseData(Fields f)
         {
             ShapeBaseData(f);
-            f.Block("ambient", GSound); f.Flag("translucent");
+            _ambientSound = f.Block("ambient", GSound); f.Flag("translucent");
             return f.Flag("noCollision");
         }
 

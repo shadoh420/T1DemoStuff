@@ -37,7 +37,12 @@ record DemoScene(
     List<double[]> TeamScores,
     List<double[]> Explosions,
     float Gravity,
-    List<SceneMission> Missions);
+    List<SceneMission> Missions,
+    List<double[]> SoundLoops,
+    List<double[]> ShapeSounds,
+    List<SceneShapeSoundSet> ShapeSoundSets);
+// A shape datablock's named sequence sounds: Files[i] (a SoundFiles index) plays while sequence Sequences[i] runs.
+record SceneShapeSoundSet(string Shape, List<string> Sequences, List<int> Files, List<bool> Loops);
 
 record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string Warning, List<Mark> Marks, List<Point> Route, DemoScene Scene, DemoInfo Info)
 {
@@ -88,6 +93,17 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
         public uint PrevMs, LastLandMs, LastStepMs;
         public float StepDist;
         public bool RightFoot;
+        public int LoopItem = -1;   // weapon whose looping fire sound (chaingun, ELF) is playing
+        public uint CreatedMs;
+        public bool SpawnChecked;
+    }
+
+    sealed class ShapeAudioTrack
+    {
+        public int MachineState, FireCount;
+        public bool Blocked;
+        public readonly double[][] Runs = new double[3][];
+        public readonly bool[] RunForward = new bool[3];
     }
 
     public static DemoIndex Read(byte[] bytes)
@@ -262,6 +278,17 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
         var soundFileIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var sounds = new List<double[]>();
         var playerAudio = new Dictionary<TribesGhost, PlayerAudioTrack>();
+        var shapeAudio = new Dictionary<TribesGhost, ShapeAudioTrack>();
+        bool seenControlPlayer = false;
+        // Looping sounds as [startMs, endMs, fileId, followGhost (-1 fixed), x, y, z, gain]: state, not events, so a
+        // seek into the middle of one still hears it.
+        var soundLoops = new List<double[]>();
+        var openLoops = new Dictionary<(TribesGhost G, int Key), double[]>();
+        // Shape thread runs as [startMs, endMs, ghost, thread, dtsSequence, soundSet, x, y, z, fresh]; the viewer
+        // names the DTS sequence from the loaded shape and looks it up in ShapeSoundSets (fresh: started in view).
+        var shapeSounds = new List<double[]>();
+        var shapeSoundSets = new List<SceneShapeSoundSet>();
+        var shapeSoundSetIds = new Dictionary<((int, int), string), int>();
         var explodedProjectiles = new HashSet<TribesGhost>();
         string palette = null;
         string skyDml = null;
@@ -403,6 +430,93 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
             if (lastCueMs.TryGetValue(sid, out uint lastMs) && ms >= lastMs && ms - lastMs < 38) return;
             lastCueMs[sid] = ms;
             sounds.Add(new[] { (double)ms, sid, kind, R2(x), R2(y), R2(z), R2(gain) });
+        }
+        void StartLoop(TribesGhost g, int key, uint ms, int soundBlock, float x, float y, float z, double gain, bool follow)
+        {
+            if (openLoops.ContainsKey((g, key)) || !stream.SoundNames.TryGetValue(soundBlock, out var wav)) return;
+            int sid = SoundFileId(wav);
+            if (sid >= 0) openLoops[(g, key)] = new double[] { ms, 0, sid, follow ? g.Index : -1, R2(x), R2(y), R2(z), R2(gain) };
+        }
+        void EndLoop(TribesGhost g, int key, uint ms)
+        {
+            if (!openLoops.Remove((g, key), out var l)) return;
+            if (ms >= l[0] + 32) { l[1] = ms; soundLoops.Add(l); }
+        }
+        void ShapeCue(uint ms, int soundBlock, TribesGhost g, double gain)
+        {
+            if (soundBlock >= 0 && stream.SoundNames.TryGetValue(soundBlock, out var wav)) AddSoundCue(ms, wav, 1, g.X, g.Y, g.Z, gain);
+        }
+        void CloseShapeRun(ShapeAudioTrack sa, int thread, uint ms)
+        {
+            if (sa.Runs[thread] is { } run) { run[1] = ms; shapeSounds.Add(run); sa.Runs[thread] = null; }
+        }
+        // Doors, turrets, ambient hums and sequence sounds of a non-player shape. Nothing one-shot fires on the update
+        // that brings a shape into view: shapes scope in and out all the time.
+        void ShapeAudio(TribesGhost g, uint ms)
+        {
+            bool first = !shapeAudio.TryGetValue(g, out var sa);
+            if (first) shapeAudio[g] = sa = new ShapeAudioTrack { MachineState = g.MachineState, FireCount = g.FireCount, Blocked = g.Blocked };
+            var key = (g.DataGroup, g.DataBlock);
+            if (stream.ShapeAmbientSounds.TryGetValue(key, out int amb) && stream.SoundLoops(amb))
+            {
+                if (g.DamageState == 0) StartLoop(g, 1, ms, amb, g.X, g.Y, g.Z + 1f, 0.6, false);
+                else EndLoop(g, 1, ms);
+            }
+            if (g.DataGroup == 7 && stream.MoverSounds.TryGetValue(g.DataBlock, out var mv))
+            {
+                // Doors, elevators, force fields: state 3 is at rest, 1 and 2 move one way or the other.
+                int st = g.MachineState;
+                if (!first && st != sa.MachineState) ShapeCue(ms, st == 3 ? mv[1] : mv[0], g, 0.8);
+                if (!first && g.Blocked && !sa.Blocked) ShapeCue(ms, mv[3], g, 0.8);
+                if (st is 1 or 2 && mv[2] >= 0 && stream.SoundLoops(mv[2])) StartLoop(g, 2, ms, mv[2], g.X, g.Y, g.Z, 0.6, false);
+                else EndLoop(g, 2, ms);
+                sa.MachineState = st; sa.Blocked = g.Blocked;
+            }
+            else if (g.DataGroup == 19 && stream.TurretSounds.TryGetValue(g.DataBlock, out var tu))
+            {
+                // Turret states: 0 off, 2 activating, 3 active, 1 deactivating.
+                int st = g.MachineState, was = sa.MachineState;
+                if (!first && st != was)
+                {
+                    if (st == 2 || (st == 3 && was is 0 or 1)) ShapeCue(ms, tu[1], g, 0.8);
+                    else if (st == 1 || (st == 0 && was is 2 or 3)) ShapeCue(ms, tu[2], g, 0.8);
+                }
+                bool loopFire = tu[0] >= 0 && stream.SoundLoops(tu[0]);
+                if (!first && !loopFire && g.FireCount != sa.FireCount) ShapeCue(ms, tu[0], g, 0.85);
+                if (loopFire && g.FireSound) StartLoop(g, 3, ms, tu[0], g.X, g.Y, g.Z, 0.85, false);
+                else EndLoop(g, 3, ms);
+                sa.MachineState = st; sa.FireCount = g.FireCount;
+            }
+            if (stream.ShapeSequenceSounds.TryGetValue(key, out var seqs) && stream.ShapeOf(g) is string shape)
+            {
+                if (!shapeSoundSetIds.TryGetValue((key, shape), out int setId))
+                {
+                    shapeSoundSetIds[(key, shape)] = setId = shapeSoundSets.Count;
+                    shapeSoundSets.Add(new SceneShapeSoundSet(shape, seqs.Select(s => s.Sequence).ToList(),
+                        seqs.Select(s => stream.SoundNames.TryGetValue(s.Sound, out var w) ? SoundFileId(w) : -1).ToList(),
+                        seqs.Select(s => stream.SoundLoops(s.Sound)).ToList()));
+                }
+                for (int i = 0; i < 3; i++)
+                {
+                    var th = g.Threads[i];
+                    bool playing = th.Active && th.State == 0 && !th.AtEnd;
+                    if (sa.Runs[i] is { } run && (!playing || (int)run[4] != th.Sequence || sa.RunForward[i] != th.Forward)) CloseShapeRun(sa, i, ms);
+                    if (playing && sa.Runs[i] == null)
+                    {
+                        sa.Runs[i] = new double[] { ms, 0, g.Index, i, th.Sequence, setId, R2(g.X), R2(g.Y), R2(g.Z + 1f), first ? 0 : 1 };
+                        sa.RunForward[i] = th.Forward;
+                    }
+                }
+            }
+        }
+        void EndGhostSounds(TribesGhost g, uint ms)
+        {
+            for (int key = 0; key < 4; key++) EndLoop(g, key, ms);
+            if (shapeAudio.Remove(g, out var sa)) for (int i = 0; i < 3; i++) CloseShapeRun(sa, i, ms);
+        }
+        void EndAllGhostSounds(uint ms)
+        {
+            foreach (var sg in shapeAudio.Keys.Concat(openLoops.Keys.Select(k => k.G)).Distinct().ToList()) EndGhostSounds(sg, ms);
         }
 
         string warning = null;
@@ -707,6 +821,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
             {
                 DropMarksFrom(before);
                 warning = $"World decoding stopped at {time / 1000.0:F2}s: {e.Message}.";
+                EndAllGhostSounds(time);   // the world stops here: no loop runs on to the end
                 continue;
             }
             count++;
@@ -727,6 +842,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
             {
                 if (g == null) continue;
                 currentGhosts.Add(g);
+                if (g.Player == null && g.DataGroup >= 0 && g.HasPosition && Sane(g.X, g.Y, g.Z)) ShapeAudio(g, time);
                 // The scene draws the first mission's terrain: its palette and volumes come from the same mission
                 // (a later mission's palette or .vol set on that terrain renders it as rainbow static).
                 bool sceneMission = terrain == null || stream.MissionResets == terrainMission;
@@ -842,6 +958,13 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                         RecordPlayerSample(g, g.X, g.Y, g.Z, g.RotZ, g.Player.Pitch, flags);
                     }
 
+                    // Released, dead, switched away, or out of ammo (an empty weapon held down fires nothing).
+                    if (playerAudio.TryGetValue(g, out var loopPat) && loopPat.LoopItem >= 0 &&
+                        (g.Player.Dead || !g.Player.Images[0].Trigger || !g.Player.Images[0].Ammo || g.Player.Images[0].Type != loopPat.LoopItem))
+                    {
+                        EndLoop(g, 0, time);
+                        loopPat.LoopItem = -1;
+                    }
                     // Detect weapon firing, weapon switching, reload, spinup/spindown, hard landings, and footsteps
                     bool firedNow = false;
                     if (!playerAudio.TryGetValue(g, out var pat))
@@ -855,6 +978,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                             PrevX = px, PrevY = py, PrevZ = pz,
                             PrevVZ = hasLocalVel ? localVz : 0f,
                             PrevMs = time,
+                            CreatedMs = time,
                             HasPos = hasPlayerPos && Sane(px, py, pz)
                         };
                         if (pat.WeaponItem >= 0 && stream.Items.TryGetValue(pat.WeaponItem, out var initW))
@@ -877,7 +1001,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                                 AddSoundCue(time, sdWav0, 1, px, py, pz + 1.4f, 0.72);
                                 pat.Trigger = false;
                             }
-                            if (pat.WeaponItem >= 0 && w0Img.Type >= 0 && !g.Player.Dead && curImgBlock >= 0 &&
+                            if (w0Img.Type >= 0 && !g.Player.Dead && curImgBlock >= 0 &&
                                 stream.ImageActivateSounds.TryGetValue(curImgBlock, out int actSnd) &&
                                 stream.SoundNames.TryGetValue(actSnd, out var actWav))
                             {
@@ -923,7 +1047,19 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                                     if (stream.ImageFireSounds.TryGetValue(item.Image, out int sndBlock) &&
                                         stream.SoundNames.TryGetValue(sndBlock, out var wav))
                                     {
-                                        AddSoundCue(time, wav, 1, px, py, pz + 1.4f, 0.85);
+                                        // A spinning or sustained weapon's looping fire sound (chaingun, ELF) plays
+                                        // while the trigger stays down. Its fire count changes on the press and again
+                                        // on the release (trigger up): that second change is no shot.
+                                        if (slot == 0 && stream.SoundLoops(sndBlock) &&
+                                            stream.ImageMounts.TryGetValue(item.Image, out var mnt) && mnt[7] is 1 or 2)
+                                        {
+                                            if (img.Trigger && !g.Player.Dead)
+                                            {
+                                                StartLoop(g, 0, time, sndBlock, px, py, pz + 1.4f, 0.85, true);
+                                                pat.LoopItem = img.Type;
+                                            }
+                                        }
+                                        else AddSoundCue(time, wav, 1, px, py, pz + 1.4f, 0.85);
                                     }
                                     if (slot == 0 && stream.ImageReloadSounds.TryGetValue(item.Image, out int rSnd) &&
                                         stream.SoundNames.TryGetValue(rSnd, out var rWav) && !string.IsNullOrEmpty(rWav) &&
@@ -1012,6 +1148,18 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                         else pat.PrevVZ = 0f;
                         pat.PrevMs = time;
                         pat.HasPos = true;
+                    }
+                    // The recorder respawns as a new player ghost with its weapon already mounted: the mount plays the
+                    // weapon's activate sound as a switch does, when control (and the Recorded camera) passes to it.
+                    // The ghost arrives about 5 s before control. Not for the recording's first player ghost.
+                    if (!pat.SpawnChecked && g.Index == stream.ControlGhost)
+                    {
+                        pat.SpawnChecked = true;
+                        if (seenControlPlayer && time - pat.CreatedMs <= 10000 && !g.Player.Dead && hasPlayerPos && Sane(px, py, pz) &&
+                            pat.PrevWeaponImage >= 0 && stream.ImageActivateSounds.TryGetValue(pat.PrevWeaponImage, out int spawnSnd) &&
+                            stream.SoundNames.TryGetValue(spawnSnd, out var spawnWav))
+                            AddSoundCue(time, spawnWav, 1, px, py, pz + 1.4f, 0.72);
+                        seenControlPlayer = true;
                     }
                     if (firedNow && activeActors.TryGetValue(g, out var ftr) && ftr.Actor.Samples.Count > 0)
                     {
@@ -1234,6 +1382,8 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                 allStatics.Add(activeStatics[oldS] with { EndMs = time });
                 activeStatics.Remove(oldS);
             }
+            foreach (var gone in shapeAudio.Keys.Concat(openLoops.Keys.Select(k => k.G)).Where(sg => !currentGhosts.Contains(sg)).Distinct().ToList())
+                EndGhostSounds(gone, time);
             removedActors.Clear();
             foreach (var kv in activeActors)
                 if (!currentGhosts.Contains(kv.Key)) removedActors.Add(kv.Key);
@@ -1446,7 +1596,10 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
         foreach (var arm in stream.Armors.Values)
             if (arm.JetSound >= 0 && stream.SoundNames.TryGetValue(arm.JetSound, out var jWav))
                 SoundFileId(jWav);
+        EndAllGhostSounds(end);
         sounds.Sort((a, b) => a[0].CompareTo(b[0]));
+        soundLoops.Sort((a, b) => a[0].CompareTo(b[0]));
+        shapeSounds.Sort((a, b) => a[0].CompareTo(b[0]));
         var effectShapeSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "lflame", "mflame", "hflame", "flag", "laserhit" };
         foreach (var fs in stream.ArmorFlameShapes.Values) if (!string.IsNullOrWhiteSpace(fs)) effectShapeSet.Add(fs);
         var teamNames = new List<string>();
@@ -1455,7 +1608,8 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
             teamNames.Add(stream.Teams.TryGetValue(ti, out var tinfo) && !string.IsNullOrWhiteSpace(tinfo.Name) ? tinfo.Name : $"Team {ti}");
         var scene = new DemoScene(players, allStatics, actors, controls, skyColor, hazeColor, bounds,
             volumes, palette, terrain, skyDml, sun, weaponShapes, soundFiles, sounds,
-            weaponNames, weaponMounts, packShapes, packNames, packMounts, effectShapeSet.ToList(), hudSamples, teamNames, teamScores, explosions, Gravity, missions);
+            weaponNames, weaponMounts, packShapes, packNames, packMounts, effectShapeSet.ToList(), hudSamples, teamNames, teamScores, explosions, Gravity, missions,
+            soundLoops, shapeSounds, shapeSoundSets);
         return new(end, $"{rec.VersionMajor}.{rec.VersionMinor}", rec.Packets.Count, count, warning,
             marks.OrderBy(m => m.Ms).ToList(), route, scene, info.Finish(end));
     }

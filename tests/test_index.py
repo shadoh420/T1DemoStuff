@@ -496,6 +496,31 @@ class IndexTest(unittest.TestCase):
         self.assertAlmostEqual(sample[4], expected_yaw, places=3)
         self.assertAlmostEqual(sample[5], expected_pitch, places=3)
 
+    def test_modern_150_header(self):
+        # 1.50 adds BYTE revision, BYTE schema, UInt32 caps, BYTE tickMs, BYTE snapshotMs after major/minor
+        packet = message_packet(("MidAirDisc", "Ada", "Bea", "1.2"))
+        record = struct.pack("<IBH", 100, 255, len(packet)) + packet + struct.pack("<I", 0xffffffff)
+
+        def recording(revision=1, schema=1, caps=0):
+            head = struct.pack("<IIBB", 2048, 2049 | 0x80000000, 1, 50)
+            return head + struct.pack("<BBIBB", revision, schema, caps, 32, 32) + record
+
+        for caps in (0, 1 << 5):  # lag compensation is host-only: no codec, still readable
+            result = run_index(recording(caps=caps))
+            self.assertEqual((result["Version"], result["Packets"], result["Warning"]), ("1.50", 1, None), caps)
+            self.assertEqual([m["Kind"] for m in result["Marks"]], ["Midair"])
+
+        project = Path(__file__).resolve().parents[1]
+        for kwargs, needle in (({"caps": (1 << 11) | (1 << 5) | (1 << 1)}, "PRECISION_ANGLES, PLAYER_SNAPSHOTS."),
+                               ({"caps": 1 << 20}, "bit 20"), ({"schema": 2}, "schema 2"), ({"revision": 3}, "revision 3")):
+            with tempfile.TemporaryDirectory() as folder:
+                rec = Path(folder) / "test.rec"
+                rec.write_bytes(recording(**kwargs))
+                r = subprocess.run(["dotnet", str(project / "bin/Release/net8.0/T1DemoStudio.dll"), "--index", str(rec)],
+                                   capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0, kwargs)
+            self.assertIn(needle, r.stderr, kwargs)
+
     def test_format_12_and_latin1_chat(self):
         # Format 1.2 recording header (streamId with high bit set, major=1, minor=2)
         recording = bytearray(struct.pack("<IIBB", 2048, 2049 | 0x80000000, 1, 2))

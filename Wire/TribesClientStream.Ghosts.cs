@@ -201,9 +201,9 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             if (f.Flag("init")) DatFile(f, g, GTurret);
             if (f.Flag("rot")) f.UF("rot", 8);
             if (f.Flag("elev")) f.UF("elev", 8);
-            if (f.Flag("fire")) f.U("count", 2);
-            if (f.Flag("state")) f.U("state", 4);
-            f.Flag("fireSound");
+            if (f.Flag("fire")) g.FireCount = f.U("count", 2);
+            if (f.Flag("state")) g.MachineState = f.U("state", 4);
+            g.FireSound = f.Flag("fireSound");
         }
 
         void Moveable(Fields f, TribesGhost g)
@@ -212,7 +212,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             if (g.Updates == 0) DatFile(f, g, GMoveable);
             if (f.Flag("path")) f.U("path", 8);
             if (f.Flag("wp")) { f.U("wp", 4); f.F("time"); }
-            if (f.Flag("state")) { f.Flag("blocked"); f.U("stop", 4); f.U("state", 2); }
+            if (f.Flag("state")) { g.Blocked = f.Flag("blocked"); f.U("stop", 4); g.MachineState = f.U("state", 2); }
         }
 
         bool Move(Fields f) { f.U("fwd", 4); f.U("back", 4); f.U("left", 4); f.U("right", 4); bool jet = f.Flag("jet"); f.Flag("jump"); f.Flag("crouch"); return jet; }

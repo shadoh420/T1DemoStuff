@@ -42,6 +42,114 @@
       this.active = new Set();
       this._jetLoop = null;
       this.loadedCount = 0;
+      this._voices = new Map(); // scene loop key -> { src, gain, pan }
+      this._voiceDemo = null;
+      this._late = [];          // one-shots that waited for their buffer to load
+      this.sequenceName = null; // (shape, dtsSequence) -> sequence name, set from the 3D renderer
+      this._t = 0;              // playback time (s) of the last step
+    }
+
+    // A shape thread run's sound: the run names a DTS sequence number, the shape's own list names it, and the
+    // datablock's sound set gives that name's sound. Null until the shape has loaded.
+    _shapeRunSound(scene, run) {
+      const set = scene.shapeSoundSets?.[run[5] | 0];
+      const name = set && this.sequenceName ? this.sequenceName(set.shape, run[4] | 0) : null;
+      const i = name ? set.sequences.indexOf(name) : -1;
+      if (i < 0 || set.files[i] < 0) return null;
+      return { file: scene.soundFiles[set.files[i]], loop: !!set.loops[i] };
+    }
+
+    // Looping sounds playing at ms: [file, followGhost, x, y, z, gain, key].
+    // ponytail: linear scan of every loop each frame; index by time if recordings reach tens of thousands.
+    _activeLoops(scene, ms) {
+      const out = [];
+      const loops = scene.soundLoops || [];
+      for (let i = 0; i < loops.length && loops[i][0] <= ms; i++) {
+        const l = loops[i];
+        if (ms < l[1]) out.push([scene.soundFiles[l[2] | 0], l[3] | 0, l[4], l[5], l[6], l[7], 'L' + i]);
+      }
+      const runs = scene.shapeSounds || [];
+      for (let i = 0; i < runs.length && runs[i][0] <= ms; i++) {
+        const r = runs[i];
+        if (ms >= r[1]) continue;
+        const snd = this._shapeRunSound(scene, r);
+        if (snd?.loop) out.push([snd.file, -1, r[6], r[7], r[8], 0.6, 'S' + i]);
+      }
+      return out;
+    }
+
+    _play(buf, gain, pan, speed) {
+      try {
+        const src = this.ctx.createBufferSource();
+        src.buffer = buf;
+        src.playbackRate.value = clamp(speed, 0.5, 2.0);
+        const g = this.ctx.createGain();
+        g.gain.value = clamp(gain, 0, 1.2);
+        if (typeof this.ctx.createStereoPanner === 'function') {
+          const p = this.ctx.createStereoPanner();
+          p.pan.value = pan;
+          src.connect(g); g.connect(p); p.connect(this.master);
+        } else {
+          src.connect(g); g.connect(this.master);
+        }
+        this.active.add(src);
+        src.onended = () => this.active.delete(src);
+        src.start();
+      } catch {}
+    }
+
+    _stopVoice(v, fade) {
+      const now = this.ctx?.currentTime ?? 0;
+      try {
+        if (fade) { v.gain.gain.setTargetAtTime(0, now, 0.03); v.src.stop(now + 0.2); }
+        else v.src.stop();
+      } catch {}
+    }
+
+    _updateSceneLoops(demo, cam, players, speed) {
+      if (this._voiceDemo !== demo) { for (const v of this._voices.values()) this._stopVoice(v, false); this._voices.clear(); this._voiceDemo = demo; }
+      const scene = demo?.scene;
+      const now = this.ctx.currentTime;
+      const want = [];
+      if (scene && cam?.pos) {
+        const byGhost = new Map((players || []).map(p => [p.ghost, p]));
+        for (const [file, follow, x, y, z, gain, key] of this._activeLoops(scene, this._t * 1000)) {
+          const p = follow >= 0 ? byGhost.get(follow) : null;
+          if (p?.dead) continue;
+          const own = p && cam.firstPerson && cam.focus && p.ghost === cam.focus.ghost;
+          const s = own ? { gain, pan: 0 } : spatialize([0, 0, 1, p ? p.x : x, p ? p.y : y, p ? p.z + 1.4 : z, gain], cam);
+          if (s.gain >= 0.02) want.push({ key, file, gain: s.gain, pan: s.pan });
+        }
+      }
+      want.sort((a, b) => b.gain - a.gain);
+      const keep = new Set();
+      for (const w of want.slice(0, 6)) {
+        const buf = this.buffers.get(w.file);
+        if (buf === undefined) { this._fetchBuffer(w.file); continue; }
+        if (!buf) continue;
+        let v = this._voices.get(w.key);
+        if (!v) {
+          try {
+            const src = this.ctx.createBufferSource();
+            src.buffer = buf;
+            src.loop = true;
+            const gain = this.ctx.createGain();
+            gain.gain.setValueAtTime(0, now);
+            const pan = typeof this.ctx.createStereoPanner === 'function' ? this.ctx.createStereoPanner() : null;
+            src.connect(gain);
+            if (pan) { pan.pan.setValueAtTime(w.pan, now); gain.connect(pan); pan.connect(this.master); }
+            else gain.connect(this.master);
+            src.start();
+            v = { src, gain, pan };
+            this._voices.set(w.key, v);
+          } catch { continue; }
+        }
+        keep.add(w.key);
+        v.src.playbackRate.setTargetAtTime(clamp(speed, 0.5, 2.0), now, 0.05);
+        v.gain.gain.setTargetAtTime(clamp(w.gain, 0, 1), now, 0.035);
+        if (v.pan) v.pan.pan.setTargetAtTime(w.pan, now, 0.035);
+      }
+      for (const [k, v] of this._voices) if (!keep.has(k)) { this._stopVoice(v, true); this._voices.delete(k); }
     }
 
     unlock() {
@@ -76,6 +184,8 @@
         try { this._jetLoop.pan?.disconnect(); } catch {}
         this._jetLoop = null;
       }
+      for (const v of this._voices.values()) this._stopVoice(v, false);
+      this._voices.clear();
     }
 
     stopAll() {
@@ -83,6 +193,7 @@
         try { src.stop(); } catch {}
       }
       this.active.clear();
+      this._late = [];
       this.stopLoops();
     }
 
@@ -105,7 +216,14 @@
     preloadDemo(demo) {
       if (!demo?.scene?.soundFiles?.length) return;
       if (!this.ctx) return;
-      for (const name of demo.scene.soundFiles.slice(0, 120)) this._fetchBuffer(name);
+      // The most used sounds first (loops always): a cue whose sound is still loading waits only 0.3 s.
+      const sc = demo.scene, uses = new Map();
+      const use = (id, n) => { if (id >= 0) uses.set(id, (uses.get(id) || 0) + n); };
+      for (const s of sc.sounds || []) use(s[1] | 0, 1);
+      for (const l of sc.soundLoops || []) use(l[2] | 0, 1e6);
+      for (const set of sc.shapeSoundSets || []) for (const f of set.files) use(f, 1e6);
+      const ids = [...uses.keys()].sort((a, b) => uses.get(b) - uses.get(a));
+      for (const id of ids.slice(0, 160)) this._fetchBuffer(sc.soundFiles[id]);
       this._fetchBuffer('thrust.wav');
       this._fetchBuffer('heavy_thrust.wav');
     }
@@ -115,6 +233,11 @@
         this.stopLoops();
         return;
       }
+      this._updateSceneLoops(demo, cam, players, speed);
+      this._updateJet(cam, players, speed);
+    }
+
+    _updateJet(cam, players, speed) {
       if (!players || !players.length || !cam?.pos) {
         if (this._jetLoop) this._jetLoop.gain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.045);
         return;
@@ -191,43 +314,49 @@
       if (this._jetLoop.pan) this._jetLoop.pan.pan.setTargetAtTime(bestPan, now, 0.035);
     }
 
+    // One-shot cues in (prevMs, endMs]: the scene's cues and the shape sequence sounds that started in view.
+    _dueCues(scene, prevMs, endMs, cam) {
+      const due = [];
+      const sounds = scene.sounds || [];
+      for (let i = cueStartIndex(sounds, prevMs); i < sounds.length && sounds[i][0] <= endMs; i++) {
+        const name = scene.soundFiles[sounds[i][1] | 0];
+        const { gain, pan } = spatialize(sounds[i], cam);
+        if (name && gain >= 0.025) due.push({ ms: sounds[i][0], name, gain, pan });
+      }
+      const runs = scene.shapeSounds || [];
+      for (let i = cueStartIndex(runs, prevMs); i < runs.length && runs[i][0] <= endMs; i++) {
+        const r = runs[i];
+        if (!r[9]) continue;
+        const snd = this._shapeRunSound(scene, r);
+        if (!snd || snd.loop) continue;
+        const { gain, pan } = spatialize([0, 0, 1, r[6], r[7], r[8], 0.8], cam);
+        if (gain >= 0.025) due.push({ ms: r[0], name: snd.file, gain, pan });
+      }
+      return due;
+    }
+
     step(demo, prevSec, curSec, cam, speed = 1) {
-      if (this.muted || this.volume <= 0.001 || !demo?.scene?.sounds?.length) return;
-      if (curSec <= prevSec || curSec - prevSec > 0.6) return;
+      this._t = curSec;
+      if (this.muted || this.volume <= 0.001 || !demo?.scene) return;
+      if (curSec <= prevSec) return;
       if (!this.ctx || this.ctx.state !== 'running') return;
-      const sounds = demo.scene.sounds;
-      const files = demo.scene.soundFiles;
-      const start = cueStartIndex(sounds, prevSec * 1000);
-      const endMs = curSec * 1000;
-      let fired = 0;
-      for (let i = start; i < sounds.length && sounds[i][0] <= endMs; i++) {
-        if (fired >= 10) break;
-        const cue = sounds[i];
-        const name = files[cue[1] | 0];
-        if (!name) continue;
-        const { gain, pan } = spatialize(cue, cam);
-        if (gain < 0.025) continue;
-        const buf = this.buffers.get(name);
-        if (buf === undefined) { this._fetchBuffer(name); continue; }
-        if (!buf) continue;
-        try {
-          const src = this.ctx.createBufferSource();
-          src.buffer = buf;
-          src.playbackRate.value = clamp(speed, 0.5, 2.0);
-          const g = this.ctx.createGain();
-          g.gain.value = clamp(gain, 0, 1.2);
-          if (typeof this.ctx.createStereoPanner === 'function') {
-            const p = this.ctx.createStereoPanner();
-            p.pan.value = pan;
-            src.connect(g); g.connect(p); p.connect(this.master);
-          } else {
-            src.connect(g); g.connect(this.master);
-          }
-          this.active.add(src);
-          src.onended = () => this.active.delete(src);
-          src.start();
-          fired++;
-        } catch {}
+      // A slow frame (assets loading right after a seek) still plays its last 0.6 s of cues.
+      prevSec = Math.max(prevSec, curSec - 0.6);
+      const now = this.ctx.currentTime;
+      const late = this._late;
+      this._late = [];
+      for (const l of late) {
+        if (now - l.at > 0.3) continue;
+        const buf = this.buffers.get(l.name);
+        if (buf === undefined) this._late.push(l);
+        else if (buf) this._play(buf, l.gain, l.pan, speed);
+      }
+      // The 12 loudest of a crowded frame, not the first 12.
+      const due = this._dueCues(demo.scene, prevSec * 1000, curSec * 1000, cam).sort((a, b) => b.gain - a.gain).slice(0, 12);
+      for (const d of due) {
+        const buf = this.buffers.get(d.name);
+        if (buf === undefined) { this._fetchBuffer(d.name); d.at = now; this._late.push(d); }
+        else if (buf) this._play(buf, d.gain, d.pan, speed);
       }
     }
 
@@ -258,8 +387,35 @@
             });
           }
         }
+        // Loops (chaingun, generator hum, station use) as one cue that repeats its sound for dur seconds, mixed
+        // from where it is when it starts (a followed player's later moves are not tracked), and the shape
+        // sequence one-shots that started in view.
+        const scene = seg.item?.scene;
+        if (scene?.soundFiles?.length && dur > 0) {
+          const s0 = seg.start * 1000, s1 = seg.end * 1000;
+          const add = (fromMs, toMs, file, x, y, z, g0, loop) => {
+            const cam = camFor ? camFor(seg.item, fromMs / 1000) : null;
+            const { gain, pan } = spatialize([0, 0, 1, x, y, z, g0], cam);
+            if (!file || gain < 0.025) return;
+            const cue = { t: Number((timelineOffset + (fromMs / 1000 - seg.start)).toFixed(4)), file, gain: Number(gain.toFixed(3)), pan: Number(pan.toFixed(3)) };
+            if (loop) cue.dur = Number(((toMs - fromMs) / 1000).toFixed(4));
+            audioCues.push(cue);
+          };
+          for (const l of scene.soundLoops || []) {
+            if (l[0] >= s1) break;
+            if (l[1] > s0) add(Math.max(l[0], s0), Math.min(l[1], s1), scene.soundFiles[l[2] | 0], l[4], l[5], l[6], l[7], true);
+          }
+          for (const r of scene.shapeSounds || []) {
+            if (r[0] >= s1) break;
+            if (r[1] <= s0) continue;
+            const snd = this._shapeRunSound(scene, r);
+            if (snd?.loop) add(Math.max(r[0], s0), Math.min(r[1], s1), snd.file, r[6], r[7], r[8], 0.6, true);
+            else if (snd && r[9] && r[0] >= s0) add(r[0], r[0], snd.file, r[6], r[7], r[8], 0.8, false);
+          }
+        }
         timelineOffset += dur;
       }
+      audioCues.sort((a, b) => a.t - b.t);
       return { duration: Number(timelineOffset.toFixed(4)), audioCues };
     }
   }
