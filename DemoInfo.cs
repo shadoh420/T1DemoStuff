@@ -28,6 +28,8 @@ sealed class DemoPlayerStats
     public int StandoffReturns { get; set; }
     public int Assists { get; set; }
     public int Caps { get; set; }
+    public int DuelWins { get; set; }
+    public int DuelLosses { get; set; }
     public int Rating { get; set; }
     // The 1.11 scoreboard (base Client::onKilled, dm.cs): every death and each team kill made count as deaths;
     // efficiency is floor(100 K / (K + D)) once K + D > 4; score is kills less suicides and team kills.
@@ -85,7 +87,8 @@ sealed class DemoInfo
 // One counted fact, in time order: what the stat sheet tallied and when. Match is the index into Matches of the
 // sheet it counted toward; null for warm-up before "Match started." and for missions with no sheet.
 // Types: join, leave, rename (Other is the old name), team, kill, teamkill, suicide, death (no killer), carrierkill,
-// grab, pickup, drop, cap, assist, return (Detail "standoff"), flagreset, objective, round, score (Other is the
+// grab, pickup, drop, cap, assist, return (Detail "standoff"), flagreset, objective, round, duel (Player won, Other
+// lost, Detail the mod's bracketed time and stats if any), score (Other is the
 // score; Detail "server" when the server sent it, else counted from captures). Flag events name the flag's team,
 // or for Find and Retrieve the flag in Detail.
 record FactEvent(uint Ms, int? Match, string Type, string Player = null, string Other = null, int? Team = null, string Detail = null, int? Client = null);
@@ -274,9 +277,9 @@ sealed class DemoInfoBuilder
             s.Efficiency = s.Kills + s.BoardDeaths > 4 ? 100 * s.Kills / (s.Kills + s.BoardDeaths) : 0;
             s.Score = s.Kills - (s.Suicides - s.NoKillerDeaths) - s.TeamKills;
         }
-        _match.Players = _stats.Values.Where(s => s.TeamMs.Count > 0 || s.Kills + s.Deaths + s.Suicides + s.Caps + s.Grabs + s.Pickups + s.Drops + s.Returns > 0).ToList();
+        _match.Players = _stats.Values.Where(s => s.TeamMs.Count > 0 || s.Kills + s.Deaths + s.Suicides + s.Caps + s.Grabs + s.Pickups + s.Drops + s.Returns + s.DuelWins + s.DuelLosses > 0).ToList();
         // A sheet only for a match where something happened; every mission still shows in Missions.
-        if (_match.Players.Any(p => p.Kills + p.Suicides + p.TeamKills + p.Caps + p.Grabs > 0) || _match.Rounds.Count > 0 || _match.Caps.Count > 0)
+        if (_match.Players.Any(p => p.Kills + p.Suicides + p.TeamKills + p.Caps + p.Grabs + p.DuelWins > 0) || _match.Rounds.Count > 0 || _match.Caps.Count > 0)
         {
             _matchIndex[_seq] = _info.Matches.Count;
             _info.Matches.Add(_match);
@@ -357,6 +360,7 @@ sealed class DemoInfoBuilder
             _match.Started = true;
             return null;
         }
+        if (DuelMessage(ms, text)) return null;
         if (msgType != 0) { FlagMessage(ms, text, msgType); return null; }
         var d = Classify(text);
         if (d != null)
@@ -376,6 +380,20 @@ sealed class DemoInfoBuilder
         }
         FlagMessage(ms, text, msgType);
         return null;
+    }
+
+    // Duel mods (DuelMOD.cs and its copies, type 1 to all when a duelist dies): "W has triumphed over L!", some adding
+    // " (01:47)" or health, ammo and accuracy in brackets. Both must be players: the team-duel variant names teams.
+    static readonly Regex DuelResult = new(@"^(.+) has triumphed over (.+?)!(?: *\((.*)\))?$", RegexOptions.CultureInvariant);
+    bool DuelMessage(uint ms, string text)
+    {
+        var m = DuelResult.Match(text);
+        if (!m.Success) return false;
+        string winner = Who(m.Groups[1].Value), loser = Who(m.Groups[2].Value);
+        if (!_names.Contains(winner) || !_names.Contains(loser)) return false;
+        Stat(winner).DuelWins++; Stat(loser).DuelLosses++;
+        Fact(ms, "duel", winner, loser, detail: m.Groups[3].Success ? m.Groups[3].Value : null);
+        return true;
     }
 
     // A server message as received, for the facts export.
@@ -651,16 +669,19 @@ h2{font-size:15px;margin:18px 4px 4px}p.note{margin:4px;color:#444}";
             }
             b.Append("</table>");
 
-            b.Append($"<table class=\"stats\"><tr><th colspan=\"{(dm ? 16 : 20)}\">Match Stats</th></tr><tr class=\"title\"><td class=\"t\">Player</td><td>Rating</td><td>K/D</td>");
+            // Duel mods' results, as wins/losses, only where there were any.
+            bool duels = m.Players.Any(p => p.DuelWins + p.DuelLosses > 0);
+            b.Append($"<table class=\"stats\"><tr><th colspan=\"{(dm ? 16 : 20) + (duels ? 1 : 0)}\">Match Stats</th></tr><tr class=\"title\"><td class=\"t\">Player</td><td>Rating</td><td>K/D</td>");
             foreach (var c in DemoInfoBuilder.ColumnsFor(dm)) b.Append($"<td>{c}</td>");
-            b.Append(dm ? "<td>Suic</td><td>TK</td><td>Deaths</td><td>Efficiency</td><td>Score</td></tr>"
-                : "<td>Suic</td><td>TK</td><td>CKill</td><td>Grb</td><td>Pckup</td><td>Drp</td><td>Ret</td><td>Stdoff Ret</td><td>Assists</td><td>Cap</td></tr>");
+            b.Append(dm ? "<td>Suic</td><td>TK</td><td>Deaths</td><td>Efficiency</td><td>Score</td>"
+                : "<td>Suic</td><td>TK</td><td>CKill</td><td>Grb</td><td>Pckup</td><td>Drp</td><td>Ret</td><td>Stdoff Ret</td><td>Assists</td><td>Cap</td>");
+            b.Append(duels ? "<td>Duels W/L</td></tr>" : "</tr>");
             foreach (var t in playTeams)
             {
                 var rows = m.Players.Where(p => p.Team == t).ToList();
                 if (ffa) rows = rows.OrderByDescending(p => p.Efficiency).ThenByDescending(p => p.Kills).ToList();
                 int alt = 1;
-                foreach (var p in rows) StatRow(b, $"alt{alt ^= 1}", E(p.Name), p, dm);
+                foreach (var p in rows) StatRow(b, $"alt{alt ^= 1}", E(p.Name), p, dm, duels);
                 var tot = new DemoPlayerStats();
                 foreach (var p in rows)
                 {
@@ -668,9 +689,10 @@ h2{font-size:15px;margin:18px 4px 4px}p.note{margin:4px;color:#444}";
                     tot.Rating += p.Rating; tot.Kills += p.Kills; tot.Deaths += p.Deaths; tot.Suicides += p.Suicides; tot.TeamKills += p.TeamKills; tot.TeamKilled += p.TeamKilled;
                     tot.CarrierKills += p.CarrierKills; tot.Grabs += p.Grabs; tot.Pickups += p.Pickups; tot.Drops += p.Drops; tot.Returns += p.Returns;
                     tot.StandoffReturns += p.StandoffReturns; tot.Assists += p.Assists; tot.Caps += p.Caps;
+                    tot.DuelWins += p.DuelWins; tot.DuelLosses += p.DuelLosses;
                     foreach (var (c, kd) in p.Weapons) { if (!tot.Weapons.TryGetValue(c, out var a)) tot.Weapons[c] = a = new int[2]; a[0] += kd[0]; a[1] += kd[1]; }
                 }
-                if (!ffa) StatRow(b, "total", E(Team(t)) + " Totals", tot, dm);
+                if (!ffa) StatRow(b, "total", E(Team(t)) + " Totals", tot, dm, duels);
             }
             b.Append("</table></div>");
         }
@@ -681,13 +703,14 @@ h2{font-size:15px;margin:18px 4px 4px}p.note{margin:4px;color:#444}";
         return b.ToString();
     }
 
-    static void StatRow(StringBuilder b, string cls, string name, DemoPlayerStats p, bool dm)
+    static void StatRow(StringBuilder b, string cls, string name, DemoPlayerStats p, bool dm, bool duels)
     {
         b.Append($"<tr class=\"{cls}\"><td class=\"t\">{name}</td><td>{p.Rating}</td><td>{p.Kills}/{p.Deaths}</td>");
         foreach (var c in DemoInfoBuilder.ColumnsFor(dm)) b.Append($"<td>{Kd(p.Weapons.GetValueOrDefault(c))}</td>");
         b.Append($"<td>{p.Suicides}</td><td>{p.TeamKills}/{p.TeamKilled}</td>");
         // Kills are in K/D; Deaths is the scoreboard's (suicides and team kills included).
-        b.Append(dm ? $"<td>{p.BoardDeaths}</td><td>{(cls == "total" ? "" : p.Efficiency + "%")}</td><td>{p.Score}</td></tr>"
-            : $"<td>{p.CarrierKills}</td><td>{p.Grabs}</td><td>{p.Pickups}</td><td>{p.Drops}</td><td>{p.Returns}</td><td>{p.StandoffReturns}</td><td>{p.Assists}</td><td>{p.Caps}</td></tr>");
+        b.Append(dm ? $"<td>{p.BoardDeaths}</td><td>{(cls == "total" ? "" : p.Efficiency + "%")}</td><td>{p.Score}</td>"
+            : $"<td>{p.CarrierKills}</td><td>{p.Grabs}</td><td>{p.Pickups}</td><td>{p.Drops}</td><td>{p.Returns}</td><td>{p.StandoffReturns}</td><td>{p.Assists}</td><td>{p.Caps}</td>");
+        b.Append(duels ? $"<td>{p.DuelWins}/{p.DuelLosses}</td></tr>" : "</tr>");
     }
 }

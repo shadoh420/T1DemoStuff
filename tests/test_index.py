@@ -610,6 +610,36 @@ class IndexTest(unittest.TestCase):
                   if e["Type"] in ("kill", "suicide", "death", "teamkill")]
         self.assertEqual(deaths, [("kill", "Bea", "Ada", "Xplosv"), ("suicide", "Ada", None, "Suicide")])
 
+    def test_duel_results(self):
+        # DuelMOD.cs: "W has triumphed over L!" (type 1), with optional bracketed stats; both must be players
+        w = BitWriter()
+        w.u(0, 2); w.flag(True)
+        for slot, name in enumerate(["Ada", "OpTioN!"]):
+            w.flag(True); w.flag(False); w.u(1099 - 1024, 7); w.u(2048 + slot, 32); w.flag(False)
+            w.string(name); w.string("base"); w.string("female1"); w.u(0, 1); w.u(0, 32); w.flag(True); w.u(0, 3)
+        w.flag(False); w.flag(False); w.flag(False)
+        packets = [w.to_bytes()]
+        for text in ["Ada has triumphed over OpTioN!!",
+                     "OpTioN! has triumphed over Ada! (Health: 68.83% Ammo: 143.% Accuracy: 37% 00:14)",
+                     "Ada has triumphed over OpTioN!! (00:15)", " has triumphed over Ada!", "Red (3) has triumphed over Blue (1) !"]:
+            s = BitWriter()
+            s.u(0, 2); s.flag(True)
+            s.flag(True); s.flag(False); s.u(1107 - 1024, 7); s.u(0, 12); s.u(1, 5); s.string(text)
+            s.flag(False); s.flag(False); s.flag(False)
+            packets.append(s.to_bytes())
+        recording = bytearray(8)
+        for index, packet in enumerate(packets, 1):
+            recording.extend(struct.pack("<IBH", 100 * index, 255, len(packet)) + packet)
+        recording.extend(struct.pack("<I", 0xffffffff))
+        facts = run_index(recording, "--facts")
+        self.assertEqual([(e["Player"], e["Other"], e.get("Detail")) for e in facts["Events"] if e["Type"] == "duel"],
+                         [("Ada", "OpTioN!", None), ("OpTioN!", "Ada", "Health: 68.83% Ammo: 143.% Accuracy: 37% 00:14"),
+                          ("Ada", "OpTioN!", "00:15")])
+        sheet = {p["Name"]: p for p in facts["Matches"][0]["Players"]}
+        self.assertEqual((sheet["Ada"]["DuelWins"], sheet["Ada"]["DuelLosses"]), (2, 1))
+        self.assertEqual((sheet["OpTioN!"]["DuelWins"], sheet["OpTioN!"]["DuelLosses"]), (1, 2))
+        self.assertIn("<td>Duels W/L</td>", run_index(recording)["Info"]["StatsHtml"])
+
     def test_facts_events_replay_to_the_sheet(self):
         # A CTF run as server messages; the recorder is Ada (slot 2048), so "the enemy flag" is Blue's
         def roster(players):
