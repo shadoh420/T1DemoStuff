@@ -20,12 +20,14 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             readonly TribesBitReader r;
             readonly TribesClientStream s;
             readonly StringBuilder line;
-            public Fields(TribesBitReader r, TribesClientStream s, bool trace) { this.r = r; this.s = s; line = trace ? new StringBuilder() : null; }
+            readonly bool allowNonFinite;
+            public Fields(TribesBitReader r, TribesClientStream s, bool trace, bool allowNonFinite = false)
+            { this.r = r; this.s = s; this.allowNonFinite = allowNonFinite; line = trace ? new StringBuilder() : null; }
             public TribesBitReader R => r;
             public string Shape;
             public string Description;
             T Note<T>(string name, T v) { line?.Append(' ').Append(name).Append('=').Append(v); return v; }
-            public float F(string n) => Note(n, r.F32());
+            public float F(string n) => Note(n, allowNonFinite ? r.F32Raw() : r.F32());
             public int I(string n) => Note(n, (int)r.UInt(32));
             public int B(string n) => Note(n, r.Int(8));
             public bool Flag(string n) => Note(n, r.Flag());
@@ -51,7 +53,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
         void ReadDataBlock(TribesBitReader r, int group, int block)
         {
             int start = r.Position;
-            var f = new Fields(r, this, Trace != null);
+            var f = new Fields(r, this, Trace != null, allowNonFinite: true);
             try { ReadDataBlockFields(r, f, group, block); }
             catch (TribesDecodeException)
             {

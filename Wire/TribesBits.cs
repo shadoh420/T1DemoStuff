@@ -69,6 +69,12 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             return value;
         }
 
+        public float F32Raw()
+        {
+            float value = BitConverter.Int32BitsToSingle((int)UInt(32));
+            return float.IsFinite(value) ? value : 0f;
+        }
+
         public byte[] Bytes(int count)
         {
             var result = new byte[count];
