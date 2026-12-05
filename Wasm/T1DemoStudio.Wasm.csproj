@@ -12,6 +12,7 @@
   <ItemGroup>
     <Compile Include="..\DemoIndex.cs" Link="DemoIndex.cs" />
     <Compile Include="..\DemoInfo.cs" Link="DemoInfo.cs" />
+    <Compile Include="..\ModDeathMessages.cs" Link="ModDeathMessages.cs" />
     <Compile Include="..\TribesGameFiles.cs" Link="TribesGameFiles.cs" />
     <Compile Include="..\Wire\*.cs" Link="Wire\%(Filename)%(Extension)" />
     <Compile Include="..\Formats\*.cs" Link="Formats\%(Filename)%(Extension)" />

@@ -583,6 +583,33 @@ class IndexTest(unittest.TestCase):
         self.assertEqual(kinds, ["Player", "Projectile"])
         self.assertIn("«sigh»", result["Marks"][0]["Text"])
 
+    def test_mod_death_messages(self):
+        # Renegades' own $deathMsg wording (ModDeathMessages.cs) counts like stock's; a non-death line naming two does not
+        w = BitWriter()
+        w.u(0, 2); w.flag(True)
+        for team, name in enumerate(["Red", "Blue"]):
+            w.flag(True); w.flag(False); w.u(1103 - 1024, 7); w.u(0, 32); w.u(team, 32); w.string(name); w.string("base")
+        for slot, (name, team) in enumerate([("Ada", 0), ("Bea", 1)]):
+            w.flag(True); w.flag(False); w.u(1099 - 1024, 7); w.u(2048 + slot, 32); w.flag(False)
+            w.string(name); w.string("base"); w.string("female1"); w.u(0, 1); w.u(0, 32); w.flag(True); w.u(team, 3)
+        w.flag(False); w.flag(False); w.flag(False)
+        packets = [w.to_bytes()]
+        for text in ["Bea sends Ada home in a small cardboard box", "Ada has an attack of the dumbass",
+                     "Ada was teamchanged by Bea."]:
+            s = BitWriter()
+            s.u(0, 2); s.flag(True)
+            s.flag(True); s.flag(False); s.u(1107 - 1024, 7); s.u(0, 12); s.u(0, 5); s.string(text)
+            s.flag(False); s.flag(False); s.flag(False)
+            packets.append(s.to_bytes())
+        recording = bytearray(8)
+        for index, packet in enumerate(packets, 1):
+            recording.extend(struct.pack("<IBH", 100 * index, 255, len(packet)) + packet)
+        recording.extend(struct.pack("<I", 0xffffffff))
+        facts = run_index(recording, "--facts")
+        deaths = [(e["Type"], e.get("Player"), e.get("Other"), e.get("Detail")) for e in facts["Events"]
+                  if e["Type"] in ("kill", "suicide", "death", "teamkill")]
+        self.assertEqual(deaths, [("kill", "Bea", "Ada", "Xplosv"), ("suicide", "Ada", None, "Suicide")])
+
     def test_facts_events_replay_to_the_sheet(self):
         # A CTF run as server messages; the recorder is Ada (slot 2048), so "the enemy flag" is Blue's
         def roster(players):

@@ -119,7 +119,10 @@ sealed class DemoInfoBuilder
         ("Env", "%2 dies."),
         ("TeamKill", "%1 mows down %3 teammate, %2"), ("TeamKill", "%1 killed %3 teammate, %2 with a mine."),
     };
-    static readonly (string Cat, Regex Re)[] Patterns = Templates.Select(t => (t.Cat, new Regex("^" +
+    // Stock's, then the mods' own (ModDeathMessages.cs) whatever mod the server runs: a match also needs both names in
+    // the roster. Fixed is a template's longest fixed text, a cheap test before its regex.
+    static readonly (string Cat, string Fixed, Regex Re)[] Patterns = Templates.Concat(ModDeathMessages.Templates.Select(m => (m.Cat, m.Text))).Select(t => (t.Cat,
+        Regex.Split(t.Text, "%[1-4]").OrderByDescending(s => s.Length).First(), new Regex("^" +
         Regex.Replace(Regex.Escape(t.Text), @"%([1-4])", m => m.Groups[1].Value switch
         {
             "1" => "(?<k>.+?)",
@@ -319,8 +322,9 @@ sealed class DemoInfoBuilder
     // A death message classified by the stock templates; null when it is not one.
     public DeathMessage Classify(string text)
     {
-        foreach (var (cat, re) in Patterns)
+        foreach (var (cat, fixedText, re) in Patterns)
         {
+            if (!text.Contains(fixedText, StringComparison.Ordinal)) continue;
             var m = re.Match(text);
             if (!m.Success) continue;
             string k = m.Groups["k"].Success ? m.Groups["k"].Value : null, v = m.Groups["v"].Success ? m.Groups["v"].Value : null;
