@@ -474,6 +474,28 @@ class IndexTest(unittest.TestCase):
         self.assertIn("female1/dsgst1", scene["SoundFiles"])
         self.assertEqual(len(scene["Sounds"]), 1)
 
+    def test_recorder_view_adds_unacknowledged_moves(self):
+        # Packet 2 (2500 ms) acknowledges move 1 (Format 1.0 counts from 1: the first record) with yaw 0.5, pitch 0.1.
+        # The later moves are the client's prediction: two whole ticks and 3/32 of the newest, pitch clamped to 88°.
+        def move(ms, turn, pitch):
+            return struct.pack("<IBB", ms, 1, 1) + struct.pack("<ffffBBBBiff", 0, 0, 0, 0, 0, 0, 0, 0, -1, turn, pitch)
+        packets = scene_and_wire_packets()
+        recording = bytearray(struct.pack("<II", 2048, 2049))
+        recording.extend(struct.pack("<IBH", packets[0][0], 255, len(packets[0][1])) + packets[0][1])
+        for args in ((2401, 9.0, 9.0), (2433, 0.2, 0.05), (2465, 0.1, 3.0), (2497, 0.3, 1.0)):
+            recording.extend(move(*args))
+        recording.extend(struct.pack("<IBH", packets[1][0], 255, len(packets[1][1])) + packets[1][1])
+        recording.extend(struct.pack("<I", 0xffffffff))
+        scene = run_index(recording)["Scene"]
+        expected_yaw = 0.5 + 0.2 + 0.1 + 0.3 * 3 / 32
+        expected_pitch = 88 * 3.141592653589793 / 180
+        control = scene["Controls"][-1]
+        self.assertAlmostEqual(control[6], expected_yaw, places=3)
+        self.assertAlmostEqual(control[7], expected_pitch, places=3)
+        sample = scene["Actors"][0]["Samples"][1]
+        self.assertAlmostEqual(sample[4], expected_yaw, places=3)
+        self.assertAlmostEqual(sample[5], expected_pitch, places=3)
+
     def test_format_12_and_latin1_chat(self):
         # Format 1.2 recording header (streamId with high bit set, major=1, minor=2)
         recording = bytearray(struct.pack("<IIBB", 2048, 2049 | 0x80000000, 1, 2))
