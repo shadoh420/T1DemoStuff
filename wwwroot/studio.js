@@ -334,7 +334,8 @@ function barCounts(item, ms) {
   // A deathmatch (the mission playing at ms) or a single team scores neither captures nor rounds: only K and D
   const missions = item.info?.missions || [];
   const mission = missions.filter(m => m.ms <= ms).pop() || missions[0]; // before the first: that one
-  const dm = /^DM$/i.test(mission?.type || '') || names.length <= 1;
+  const anyTeamEvent = barEvents(item).some(m => m.kind === 'Capture' || m.kind === 'Round');
+  const dm = /^DM|Duel/i.test(mission?.type || '') || names.length <= 1 || (names.length > 4 && !anyTeamEvent);
   const parts = dm ? [] : score(rounds ? 'Round' : 'Capture').map(([t, n]) => teamTag(names[t]) + ':' + n);
   // K and D are the recorder's own, whatever the bar shows
   const own = kind => (item.marks || []).filter(m => m.pov && m.kind === kind && m.ms <= ms).length;

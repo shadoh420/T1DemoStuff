@@ -1931,8 +1931,9 @@
       return 'p_pack';
     }
 
-    // Integer scale of the 640x480 stock HUD layout, so its bitmaps and PFT glyphs stay pixel-exact.
-    _hudScale(cssH) { return Math.max(1, Math.round(cssH / 480)); }
+    // Integer scale of the 640x480 stock HUD layout: floor on both axes so virtual W >= 640 and H >= 480
+    // (prevents chat/sensor overlap and bottom-right scoreboard overflow on 720p-1080p viewports).
+    _hudScale(cssW, cssH) { return Math.max(1, Math.min(Math.floor(cssW / 640), Math.floor(cssH / 480))); }
 
     // Stock PFT text: glyph width + font spacing per character; a glyph's top sits at baseline + glyph baseline - height + 2.
     // Stock PFON metrics: lower-caps fonts draw a-z as A-Z; fixed-width fonts advance the cell width; a missing
@@ -2069,7 +2070,8 @@
         const ret = spr('reticle');
         if (ret) {
           hctx.imageSmoothingEnabled = false;
-          const rw = ret.width * this._hudScale(cssH), rh = ret.height * this._hudScale(cssH);
+          const rs = this._hudScale(cssW, cssH);
+          const rw = ret.width * rs, rh = ret.height * rs;
           hctx.drawImage(ret, mx - Math.floor(rw / 2), my - Math.floor(rh / 2), rw, rh);
         } else {
           hctx.strokeStyle = 'rgba(56, 245, 76, 0.9)';
@@ -2090,7 +2092,7 @@
 
       hctx.imageSmoothingEnabled = false;
       // Stock Tribes 1 HUD (play.gui / FearGui controls) laid out in its native 640x480 units at an integer scale.
-      const S = this._hudScale(cssH);
+      const S = this._hudScale(cssW, cssH);
       const W = cssW / S, H = cssH / S;
       hctx.save();
       hctx.scale(S, S);
@@ -2196,16 +2198,37 @@
         const dw = this._pftMeasure('if_g_8.pft', '000');
         pft('if_g_8.pft', '000', Math.trunc(cx + 1 - (dw >> 1)), Math.trunc(cy - ((this._hudFonts.get('if_g_8.pft') || {}).height || 8) + 3), '#00ff00');
 
-        // Team scores with the stock objective flag icons (flag_atbase / flag_notatbase) under the compass
-        const scores = sampleTeamScores(scene.teamNames, scene.teamScores, ms);
-        if (scores.length >= 2) {
-          if (scene._hasFlagCarry === undefined)
-            scene._hasFlagCarry = scene.actors.some(a => a.kind === 'Player' && a.samples.some(s => (s[6] | 0) & 64));
+        // Team scores with the stock objective flag icons (flag_atbase / flag_notatbase) under the compass.
+        // Skip in non-team modes (DM / Duel / Practice) and hide unused placeholder teams (e.g. Generic 1-4).
+        const missions = demo.info?.missions || [];
+        const curMission = missions.filter(m => m.ms <= ms).pop() || missions[0];
+        const isNonTeamMode = /^(dm|deathmatch|duel|duelmod|practice|training)$/i.test((curMission?.type || '').trim());
+        if (scene._hasFlagCarry === undefined)
+          scene._hasFlagCarry = scene.actors.some(a => a.kind === 'Player' && a.samples.some(s => (s[6] | 0) & 64));
+        if (scene._activeTeams === undefined) {
+          const active = new Set();
+          let anyNonZero = false;
+          for (const p of scene.players || []) if (p.team >= 0) active.add(p.team);
+          for (const a of scene.actors || []) if (a.kind === 'Player' && a.team >= 0) active.add(a.team);
+          for (const s of scene.teamScores || []) if ((s[2] | 0) !== 0) { active.add(s[1] | 0); anyNonZero = true; }
+          scene._activeTeams = active;
+          scene._anyTeamScore = anyNonZero;
+        }
+        const rawScores = sampleTeamScores(scene.teamNames, scene.teamScores, ms);
+        const scores = isNonTeamMode ? [] : rawScores.filter(sc => {
+          const isGeneric = /^generic\s*\d*$/i.test((sc.name || '').trim()) || /^team\s*\d+$/i.test((sc.name || '').trim());
+          if (sc.score !== 0) return true;
+          if (isGeneric && !scene._activeTeams.has(sc.team)) return false;
+          return scene._activeTeams.size === 0 || scene._activeTeams.has(sc.team);
+        });
+        const hideAllZeroFlood = !scene._hasFlagCarry && !scene._anyTeamScore && rawScores.length > 4;
+        if (scores.length >= 2 && !hideAllZeroFlood) {
           const carriers = new Set(livePlayers.filter(p => p.hasFlag).map(p => p.team));
           const rowH = scene._hasFlagCarry ? 40 : 16, pw = scene._hasFlagCarry ? 96 : 64;
-          const px0 = W - pw, py0 = y0 + 64 + 4;
+          const boxH = rowH * scores.length + 4;
+          const px0 = W - pw, py0 = Math.max(4, Math.min(y0 + 64 + 4, H - boxH - 4));
           hctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
-          hctx.fillRect(px0, py0, pw, rowH * scores.length + 4);
+          hctx.fillRect(px0, py0, pw, boxH);
           for (let i = 0; i < scores.length; i++) {
             const sc = scores[i];
             const ry = py0 + 2 + i * rowH;
@@ -2735,11 +2758,10 @@
                 }
               }
             } else if (isLobbed) {
-              // Hand grenades (Mine) and launcher grenades (Grenade): visible pulsing orange olite beacon
+              // Hand grenades (Mine) and launcher grenades (Grenade): soft pulsing orange beacon glow
               if (isGrenadeShape) {
                 const blink = 0.60 + 0.40 * Math.sin(timeSec * 20 + pr.x);
-                const oliteIdx = ((timeSec * 10) % 1);
-                this._pushBillboard(true, this._effectTex('olite', oliteIdx), [pr.x, pr.y, pr.z + 0.08], pr.resting ? 0.34 : 0.38, basis, [1.0, 0.64, 0.18, 0.92 * blink], 0);
+                this._pushBillboard(true, this.gpu.radialTex, [pr.x, pr.y, pr.z + 0.08], pr.resting ? 0.30 : 0.34, basis, [1.0, 0.60, 0.14, 0.85 * blink], 0);
               }
               if (vlen > 0.8 && !pr.resting && pr.cls === 'Grenade') {
                 // Launcher grenades leave light smoke along their parabolic arc; hand grenades do not
