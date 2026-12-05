@@ -156,7 +156,7 @@ sealed class DemoInfoBuilder
     int _seq;
     readonly Dictionary<int, int> _matchIndex = new();
     readonly List<(FactEvent Event, int Seq)> _events = new();
-    Dictionary<int, (string Name, int Team)> _slots = new();
+    Dictionary<int, (string Name, int Team, int Connection)> _slots = new();
     DemoMatch NewMatch(uint ms) { _seq++; return new DemoMatch { StartMs = ms }; }
     void Fact(uint ms, string type, string player = null, string other = null, int? team = null, string detail = null, int? client = null) =>
         _events.Add((new FactEvent(ms, null, type, player, other, team, detail, client), _seq));
@@ -202,17 +202,23 @@ sealed class DemoInfoBuilder
         if (_stream.RosterVersion == _rosterVersion) return;
         _rosterVersion = _stream.RosterVersion;
         // By client slot, so a rename in place reads as a rename, not a leave and a join.
-        var slots = new Dictionary<int, (string Name, int Team)>();
+        // A slot taken by a new connection since the last sync is a leave and a join, not a rename.
+        var slots = new Dictionary<int, (string Name, int Team, int Connection)>();
         foreach (var (id, p) in _stream.Players)
         {
             if (string.IsNullOrWhiteSpace(p.Name)) continue;
-            if (!_slots.TryGetValue(id, out var was)) Fact(ms, "join", p.Name, team: p.Team, client: id);
+            if (_slots.TryGetValue(id, out var was) && was.Connection != p.Connection)
+            {
+                Fact(ms, "leave", was.Name, team: was.Team, client: id);
+                _slots.Remove(id);
+            }
+            if (!_slots.TryGetValue(id, out was)) Fact(ms, "join", p.Name, team: p.Team, client: id);
             else
             {
                 if (was.Name != p.Name) Fact(ms, "rename", p.Name, was.Name, client: id);
                 if (was.Team != p.Team) Fact(ms, "team", p.Name, team: p.Team, client: id);
             }
-            slots[id] = (p.Name, p.Team);
+            slots[id] = (p.Name, p.Team, p.Connection);
         }
         foreach (var (id, was) in _slots) if (!slots.ContainsKey(id)) Fact(ms, "leave", was.Name, team: was.Team, client: id);
         _slots = slots;

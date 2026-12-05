@@ -726,6 +726,14 @@ class IndexTest(unittest.TestCase):
             s.flag(False); s.flag(False); s.flag(False)
             packets.append(s.to_bytes())
         packets.append(roster([(2050, "Cyrus", 0)]))
+        # Bea leaves and Dee takes her slot in the same packet: a leave and a join, not a rename
+        s = BitWriter()
+        s.u(0, 2); s.flag(True)
+        s.flag(True); s.flag(False); s.u(1100 - 1024, 7); s.u(2049 - 2048, 7)  # PlayerRemove (1100)
+        s.flag(True); s.flag(False); s.u(1099 - 1024, 7); s.u(2049, 32); s.flag(False)
+        s.string("Dee"); s.string("base"); s.string("female1"); s.u(0, 1); s.u(0, 32); s.flag(True); s.u(1, 3)
+        s.flag(False); s.flag(False); s.flag(False)
+        packets.append(s.to_bytes())
         packets.append(message_packet(("cp", "<jc><f1>Ada\n\nFlag bonus:  **** Daunting Grab ****", "4")))
         packets.append(message_packet(("BP", "<jc>Your score: 3 points", "2")))
         recording = bytearray(struct.pack("<II", 2048, 0))
@@ -752,7 +760,9 @@ class IndexTest(unittest.TestCase):
         self.assertIn({"Type": "flagreset", "Team": 1}, [{k: e[k] for k in ("Type", "Team")} for e in facts["Events"] if e["Type"] == "flagreset"])
         self.assertTrue(any(e["Type"] == "rename" and e["Player"] == "Cyrus" and e["Other"] == "Cy" and e["Client"] == 2050
                             for e in facts["Events"]))
-        msgs = [(m["From"], m["Text"]) for m in facts["Messages"]]
+        self.assertEqual([(e["Type"], e["Player"]) for e in facts["Events"] if e.get("Client") == 2049 and e["Type"] in ("join", "leave", "rename")],
+                         [("join", "Bea"), ("leave", "Bea"), ("join", "Dee")])
+        msgs =[(m["From"], m["Text"]) for m in facts["Messages"]]
         self.assertIn((0, "Ada took the Blue flag!~wflag1.wav"), msgs)
         self.assertIn((5, "Welcome to the server"), msgs)
         self.assertEqual([(p["Kind"], p["Text"]) for p in facts["Prints"]],
