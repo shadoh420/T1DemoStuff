@@ -843,6 +843,10 @@
       this.fov = 90;
       this.showLabels = true;
       this.showHud = true;
+      this.editHud = false;
+      this.hudLayout = {}; // id -> { dx, dy, hidden }
+      this._hudHandles = [];
+      this.onHudLayoutChanged = null;
       this.showTrails = false; // clean authentic game look by default; toggleable in toolbar
       this.showStatics = true;
       this.showProjectiles = true;
@@ -884,9 +888,26 @@
 
     _bindInputs() {
       let drag = null;
+      let hudDrag = null;
       let scrubTimeline = false;
       const target = this.hudCanvas;
       target.tabIndex = 0;
+      const hitHudHandle = (x, y) => {
+        const list = this._hudHandles || [];
+        for (let i = list.length - 1; i >= 0; i--) {
+          const h = list[i];
+          const tr = h.toggleRect;
+          if (tr && x >= tr.x && x <= tr.x + tr.w && y >= tr.y && y <= tr.y + tr.h) return { handle: h, onToggle: true };
+          if (x >= h.bx && x <= h.bx + h.bw && y >= h.by && y <= h.by + h.bh) return { handle: h, onToggle: false };
+        }
+        return null;
+      };
+      const toggleHudHidden = id => {
+        const cur = this.hudLayout[id] || { dx: 0, dy: 0, hidden: false };
+        this.hudLayout[id] = { dx: cur.dx || 0, dy: cur.dy || 0, hidden: !cur.hidden };
+        if (this.onHudLayoutChanged) this.onHudLayoutChanged();
+        if (this.onCameraMoved) this.onCameraMoved();
+      };
       const tryScrubAt = (clientX, clientY) => {
         const r = this._timelineRect;
         if (!r || !this._lastDemo || !this.showHud || !this.onSeek) return false;
@@ -899,13 +920,42 @@
         }
         return false;
       };
+      target.addEventListener('contextmenu', e => {
+        if (!this.editHud) return;
+        const rect = target.getBoundingClientRect();
+        const hit = hitHudHandle(e.clientX - rect.left, e.clientY - rect.top);
+        if (hit) {
+          e.preventDefault();
+          toggleHudHidden(hit.handle.id);
+        }
+      });
       target.addEventListener('pointerdown', e => {
         if (e.button !== 0) return;
+        const rect = target.getBoundingClientRect();
+        const lx = e.clientX - rect.left, ly = e.clientY - rect.top;
+        if (this.editHud) {
+          const hit = hitHudHandle(lx, ly);
+          if (hit) {
+            if (hit.onToggle) {
+              toggleHudHidden(hit.handle.id);
+              return;
+            }
+            target.setPointerCapture(e.pointerId);
+            const h = hit.handle;
+            const cur = this.hudLayout[h.id] || { dx: 0, dy: 0, hidden: false };
+            hudDrag = {
+              id: h.id, defX: h.defX, defY: h.defY, w: h.w, h: h.h,
+              scale: h.scale, W: h.W, H: h.H,
+              startX: e.clientX, startY: e.clientY,
+              origDx: cur.dx || 0, origDy: cur.dy || 0,
+              hidden: !!cur.hidden
+            };
+          }
+          return;
+        }
         const sr = this._scopeJumpRect;
         if (sr && this._scopeJumpMs >= 0 && this.onSeek) {
-          const rect = target.getBoundingClientRect();
-          const x = e.clientX - rect.left, y = e.clientY - rect.top;
-          if (x >= sr.x && x <= sr.x + sr.w && y >= sr.y && y <= sr.y + sr.h) {
+          if (lx >= sr.x && lx <= sr.x + sr.w && ly >= sr.y && ly <= sr.y + sr.h) {
             this.onSeek(this._scopeJumpMs / 1000);
             return;
           }
@@ -915,10 +965,37 @@
         if (tryScrubAt(e.clientX, e.clientY)) { scrubTimeline = true; return; }
         drag = [e.clientX, e.clientY];
       });
-      const endDrag = () => { drag = null; scrubTimeline = false; };
+      const endDrag = () => {
+        if (hudDrag) {
+          hudDrag = null;
+          if (this.onHudLayoutChanged) this.onHudLayoutChanged();
+        }
+        drag = null;
+        scrubTimeline = false;
+      };
       target.addEventListener('pointerup', endDrag);
       target.addEventListener('pointercancel', endDrag);
       target.addEventListener('pointermove', e => {
+        if (hudDrag) {
+          const ndx = hudDrag.origDx + (e.clientX - hudDrag.startX) / hudDrag.scale;
+          const ndy = hudDrag.origDy + (e.clientY - hudDrag.startY) / hudDrag.scale;
+          const minDx = -hudDrag.defX, maxDx = Math.max(0, hudDrag.W - hudDrag.w) - hudDrag.defX;
+          const minDy = -hudDrag.defY, maxDy = Math.max(0, hudDrag.H - hudDrag.h) - hudDrag.defY;
+          this.hudLayout[hudDrag.id] = {
+            dx: Math.round(clamp(ndx, minDx, maxDx)),
+            dy: Math.round(clamp(ndy, minDy, maxDy)),
+            hidden: hudDrag.hidden
+          };
+          if (this.onCameraMoved) this.onCameraMoved();
+          return;
+        }
+        if (this.editHud) {
+          const rect = target.getBoundingClientRect();
+          const hit = hitHudHandle(e.clientX - rect.left, e.clientY - rect.top);
+          target.style.cursor = !hit ? 'default' : hit.onToggle ? 'pointer' : 'move';
+          return;
+        }
+        if (target.style.cursor) target.style.cursor = '';
         if (scrubTimeline) { tryScrubAt(e.clientX, e.clientY); return; }
         if (!drag) return;
         const dx = e.clientX - drag[0], dy = e.clientY - drag[1];
@@ -2065,12 +2142,17 @@
       }
 
       // Stock Tribes 1 Center Reticle (H_Reticle.bmp) in 1st Person / Recorded modes
-      if (cam.firstPerson) {
-        const mx = Math.round(cssW * 0.5), my = Math.round(cssH * 0.5);
+      const editMode = !!(this.editHud && !isExport);
+      const reticleCfg = this.hudLayout.reticle || { dx: 0, dy: 0, hidden: false };
+      if (cam.firstPerson && (!reticleCfg.hidden || editMode)) {
+        const rs = this._hudScale(cssW, cssH);
+        const mx = Math.round(cssW * 0.5 + (reticleCfg.dx || 0) * rs);
+        const my = Math.round(cssH * 0.5 + (reticleCfg.dy || 0) * rs);
+        hctx.save();
+        if (reticleCfg.hidden && editMode) hctx.globalAlpha = 0.25;
         const ret = spr('reticle');
         if (ret) {
           hctx.imageSmoothingEnabled = false;
-          const rs = this._hudScale(cssW, cssH);
           const rw = ret.width * rs, rh = ret.height * rs;
           hctx.drawImage(ret, mx - Math.floor(rw / 2), my - Math.floor(rh / 2), rw, rh);
         } else {
@@ -2083,9 +2165,11 @@
           hctx.moveTo(mx, my + 3); hctx.lineTo(mx, my + 8);
           hctx.stroke();
         }
+        hctx.restore();
       }
 
-      if (!this.showHud) {
+      this._hudHandles = [];
+      if (!this.showHud && !editMode) {
         hctx.imageSmoothingEnabled = prevSmooth;
         return;
       }
@@ -2094,6 +2178,25 @@
       // Stock Tribes 1 HUD (play.gui / FearGui controls) laid out in its native 640x480 units at an integer scale.
       const S = this._hudScale(cssW, cssH);
       const W = cssW / S, H = cssH / S;
+      const hudBox = (id, label, defX, defY, w, h, drawFn, hasContent = true) => {
+        const cfg = this.hudLayout[id] || { dx: 0, dy: 0, hidden: false };
+        const hidden = !!cfg.hidden;
+        if (!editMode && (hidden || !hasContent)) return;
+        const x = Math.round(clamp(defX + (cfg.dx || 0), 0, Math.max(0, W - w)));
+        const y = Math.round(clamp(defY + (cfg.dy || 0), 0, Math.max(0, H - h)));
+        hctx.save();
+        hctx.translate(x - defX, y - defY);
+        if (hidden && editMode) hctx.globalAlpha = 0.28;
+        if (hasContent) drawFn();
+        hctx.restore();
+        if (editMode) {
+          const bw = Math.max(w * S, 68), bh = Math.max(h * S, 24);
+          const bx = clamp(x * S, 2, Math.max(2, cssW - bw - 2));
+          const by = clamp(y * S, 2, Math.max(2, cssH - bh - 2));
+          this._hudHandles.push({ id, label, defX, defY, w, h, bx, by, bw, bh, hidden, scale: S, W, H });
+        }
+      };
+
       hctx.save();
       hctx.scale(S, S);
       const pft = (name, text, x, y, fallbackCss) => this._pftText(hctx, name, text, x, y, fallbackCss);
@@ -2101,7 +2204,7 @@
       // 1. healthHud (0,0) and jetPackHud (0,35): hudtrans bezel, HH/HJ icon, 85 px clipped fill between end caps.
       // Only show the recorder's own health/energy bars when viewing the recorder (or overview/free cam).
       const showRecHud = !!(hud && (cam.isRecorderPov || (!cam.focus && !cam.outOfScope)));
-      if (showRecHud) {
+      {
         const border = spr('hudtrans');
         const bar = (oy, flip, icon, iconY, clipY, frac, endImg, fillCss) => {
           if (border) {
@@ -2121,13 +2224,18 @@
           }
           hctx.restore();
         };
-        const hw = hud.health > 0 ? clamp(Math.floor(hud.health * 85), 1, 85) : 0;
-        if (hw >= 1 && hw <= 27) { if (this._lowHealthSince == null) this._lowHealthSince = timeSec; } else this._lowHealthSince = null;
-        const red = this._lowHealthSince != null ? ((Math.floor((timeSec - this._lowHealthSince) * 1000) >> 9) & 1) === 0 : hw < 28;
-        const level = hw >= 57 ? 'Green' : hw >= 28 ? 'Yellow' : 'Red';
-        bar(0, false, spr(red ? 'hhIconRed' : 'hhIconGreen'), 3, 10, hud.health, spr('hhEnd' + level),
-          level === 'Green' ? '#00ff00' : level === 'Yellow' ? '#ffff00' : '#ff0000');
-        bar(35, true, spr('hjIconGreen'), 8, 11, hud.energy, spr('hjEndGreen'), 'rgb(4, 197, 252)');
+        hudBox('health', 'Health', 0, 0, 130, 33, () => {
+          const frac = showRecHud ? hud.health : 1.0;
+          const hw = frac > 0 ? clamp(Math.floor(frac * 85), 1, 85) : 0;
+          if (hw >= 1 && hw <= 27) { if (this._lowHealthSince == null) this._lowHealthSince = timeSec; } else this._lowHealthSince = null;
+          const red = this._lowHealthSince != null ? ((Math.floor((timeSec - this._lowHealthSince) * 1000) >> 9) & 1) === 0 : hw < 28;
+          const level = hw >= 57 ? 'Green' : hw >= 28 ? 'Yellow' : 'Red';
+          bar(0, false, spr(red ? 'hhIconRed' : 'hhIconGreen'), 3, 10, frac, spr('hhEnd' + level),
+            level === 'Green' ? '#00ff00' : level === 'Yellow' ? '#ffff00' : '#ff0000');
+        }, showRecHud);
+        hudBox('energy', 'Energy', 0, 35, 130, 33, () => {
+          bar(35, true, spr('hjIconGreen'), 8, 11, showRecHud ? hud.energy : 1.0, spr('hjEndGreen'), 'rgb(4, 197, 252)');
+        }, showRecHud);
       }
 
       // 2. chatDisplayHud (195,11), FearGuiChatDisplay: 370 wide, lines * font height + 6 high, half shade, a bracket
@@ -2137,7 +2245,7 @@
         const cssOf = t => t === 0 ? '#ffffff' : (t === 1 || t === 4) ? '#ff2020' : t === 3 ? '#00ff00' : '#ffff00';
         const fh = name => (this._hudFonts.get(name) || {}).height || 13;
         const lines = 5, lh = fh('if_w_10b.pft');
-        const chatW = Math.min(370, W - 1), chatX = Math.min(195, W - chatW);
+        const chatW = Math.min(370, W - 1), chatX = Math.min(195, W - chatW), chatH = lines * lh + 6;
         const rows = [];
         if (demo.marks && demo.marks.length) {
           for (let i = demo.marks.length - 1; i >= 0 && rows.length < lines; i--) {
@@ -2151,52 +2259,58 @@
             for (let r = wrapped.length - 1; r >= 0 && rows.length < lines; r--) rows.push({ text: wrapped[r], type: m.msgType });
           }
         }
-        if (rows.length) {
-          const h = lines * lh + 6;
+        hudBox('chat', 'Chat', chatX, 11, chatW, chatH, () => {
           hctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
-          hctx.fillRect(chatX, 11, chatW, h);
-          this._hudBracket(hctx, chatX, 11, 4, 11 + h - 1);
-          this._hudBracket(hctx, chatX + chatW - 1, 11, -4, 11 + h - 1);
+          hctx.fillRect(chatX, 11, chatW, chatH);
+          this._hudBracket(hctx, chatX, 11, 4, 11 + chatH - 1);
+          this._hudBracket(hctx, chatX + chatW - 1, 11, -4, 11 + chatH - 1);
           hctx.save();
-          hctx.beginPath(); hctx.rect(chatX, 11, chatW, h); hctx.clip();
-          let y = 11 + h - 6;
+          hctx.beginPath(); hctx.rect(chatX, 11, chatW, chatH); hctx.clip();
+          let y = 11 + chatH - 6;
           for (const row of rows) y -= fh(fontOf(row.type));
           for (let r = rows.length - 1; r >= 0; r--) {
             pft(fontOf(rows[r].type), rows[r].text, chatX + 10, y, cssOf(rows[r].type));
             y += fh(fontOf(rows[r].type));
           }
           hctx.restore();
-        }
+        }, rows.length > 0);
       }
 
       // 3. sensorHUD (496,0 -> right-anchored): ping.bmp base clipped to 32x23; compassHud (576,168): Compass.bmp,
       // rotating N/E/S/W, fixed red heading line and the 000 waypoint distance.
       {
-        const sensor = spr('sensorBase');
-        if (sensor) hctx.drawImage(sensor, 0, 0, 32, 23, W - 144, 0, 32, 23);
-        // FGHSensorPing: jammed shows HP_Supressed; pinged cycles Lo, Med, Hi, Hi, Hi, Hi at 10 Hz, centred on the control.
-        if (hud && hud.sensor) {
-          const step = Math.floor(hud.sensorSec * 10) % 6;
-          const ov = spr(hud.sensor === 2 ? 'pingJammed' : step === 0 ? 'pingLo' : step === 1 ? 'pingMed' : 'pingHi');
-          if (ov) hctx.drawImage(ov, W - 144 + ((32 - ov.width) >> 1), (23 - ov.height) >> 1);
-        }
+        const sensorX = W - 144;
+        hudBox('sensor', 'Sensor', sensorX, 0, 32, 23, () => {
+          const sensor = spr('sensorBase');
+          if (sensor) hctx.drawImage(sensor, 0, 0, 32, 23, sensorX, 0, 32, 23);
+          // FGHSensorPing: jammed shows HP_Supressed; pinged cycles Lo, Med, Hi, Hi, Hi, Hi at 10 Hz, centred on the control.
+          if (hud && hud.sensor) {
+            const step = Math.floor(hud.sensorSec * 10) % 6;
+            const ov = spr(hud.sensor === 2 ? 'pingJammed' : step === 0 ? 'pingLo' : step === 1 ? 'pingMed' : 'pingHi');
+            if (ov) hctx.drawImage(ov, sensorX + ((32 - ov.width) >> 1), (23 - ov.height) >> 1);
+          }
+        }, true);
+
         // FearGui::CompassHud: the letters and ticks are polylines (palette 0xfc) turned by the yaw about the bitmap
         // centre (31.5, 31.5), a fixed red needle (0xf3) and "000" at (trunc(cx + 1 - w/2), trunc(cy - fontHeight + 3)).
-        const comp = spr('compass');
-        const x0 = W - 64, y0 = 168, cx = x0 + 31.5, cy = y0 + 31.5;
-        if (comp) hctx.drawImage(comp, x0, y0, 64, 64);
-        const sn = Math.sin(cam.yaw), cs = Math.cos(cam.yaw);
-        hctx.fillStyle = this._guiColor(0xfc);
-        for (const line of COMPASS_GLYPHS) {
-          for (let i = 0; i + 3 < line.length; i += 2) {
-            hudLine(hctx, Math.trunc(cx + line[i] * cs - line[i + 1] * sn), Math.trunc(cy + line[i + 1] * cs + line[i] * sn),
-              Math.trunc(cx + line[i + 2] * cs - line[i + 3] * sn), Math.trunc(cy + line[i + 3] * cs + line[i + 2] * sn));
+        const x0 = W - 64, y0 = 168;
+        hudBox('compass', 'Compass', x0, y0, 64, 64, () => {
+          const comp = spr('compass');
+          const cx = x0 + 31.5, cy = y0 + 31.5;
+          if (comp) hctx.drawImage(comp, x0, y0, 64, 64);
+          const sn = Math.sin(cam.yaw), cs = Math.cos(cam.yaw);
+          hctx.fillStyle = this._guiColor(0xfc);
+          for (const line of COMPASS_GLYPHS) {
+            for (let i = 0; i + 3 < line.length; i += 2) {
+              hudLine(hctx, Math.trunc(cx + line[i] * cs - line[i + 1] * sn), Math.trunc(cy + line[i + 1] * cs + line[i] * sn),
+                Math.trunc(cx + line[i + 2] * cs - line[i + 3] * sn), Math.trunc(cy + line[i + 3] * cs + line[i + 2] * sn));
+            }
           }
-        }
-        hctx.fillStyle = this._guiColor(0xf3);
-        hudLine(hctx, Math.trunc(cx), Math.trunc(cy) - 28, Math.trunc(cx), Math.trunc(cy) - 13);
-        const dw = this._pftMeasure('if_g_8.pft', '000');
-        pft('if_g_8.pft', '000', Math.trunc(cx + 1 - (dw >> 1)), Math.trunc(cy - ((this._hudFonts.get('if_g_8.pft') || {}).height || 8) + 3), '#00ff00');
+          hctx.fillStyle = this._guiColor(0xf3);
+          hudLine(hctx, Math.trunc(cx), Math.trunc(cy) - 28, Math.trunc(cx), Math.trunc(cy) - 13);
+          const dw = this._pftMeasure('if_g_8.pft', '000');
+          pft('if_g_8.pft', '000', Math.trunc(cx + 1 - (dw >> 1)), Math.trunc(cy - ((this._hudFonts.get('if_g_8.pft') || {}).height || 8) + 3), '#00ff00');
+        }, true);
 
         // Team scores with the stock objective flag icons (flag_atbase / flag_notatbase) under the compass.
         // Skip in non-team modes (DM / Duel / Practice) and hide unused placeholder teams (e.g. Generic 1-4).
@@ -2222,34 +2336,38 @@
           return scene._activeTeams.size === 0 || scene._activeTeams.has(sc.team);
         });
         const hideAllZeroFlood = !scene._hasFlagCarry && !scene._anyTeamScore && rawScores.length > 4;
-        if (scores.length >= 2 && !hideAllZeroFlood) {
-          const carriers = new Set(livePlayers.filter(p => p.hasFlag).map(p => p.team));
+        const showScores = scores.length >= 2 && !hideAllZeroFlood;
+        if (showScores || editMode) {
           const rowH = scene._hasFlagCarry ? 40 : 16, pw = scene._hasFlagCarry ? 96 : 64;
-          const boxH = rowH * scores.length + 4;
+          const boxH = rowH * Math.max(2, scores.length) + 4;
           const px0 = W - pw, py0 = Math.max(4, Math.min(y0 + 64 + 4, H - boxH - 4));
-          hctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
-          hctx.fillRect(px0, py0, pw, boxH);
-          for (let i = 0; i < scores.length; i++) {
-            const sc = scores[i];
-            const ry = py0 + 2 + i * rowH;
-            let tx = px0 + 4;
-            if (scene._hasFlagCarry) {
-              // A flag is out when someone on another team carries one; with more than two teams the carrier's target is unknown.
-              const taken = scores.length === 2 && [...carriers].some(t => t !== sc.team);
-              const icon = spr(taken ? 'flagTaken' : 'flagBase');
-              if (icon) hctx.drawImage(icon, px0 + 2, ry);
-              tx = px0 + 44;
+          hudBox('scores', 'Scores', px0, py0, pw, boxH, () => {
+            const carriers = new Set(livePlayers.filter(p => p.hasFlag).map(p => p.team));
+            hctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
+            hctx.fillRect(px0, py0, pw, boxH);
+            for (let i = 0; i < scores.length; i++) {
+              const sc = scores[i];
+              const ry = py0 + 2 + i * rowH;
+              let tx = px0 + 4;
+              if (scene._hasFlagCarry) {
+                // A flag is out when someone on another team carries one; with more than two teams the carrier's target is unknown.
+                const taken = scores.length === 2 && [...carriers].some(t => t !== sc.team);
+                const icon = spr(taken ? 'flagTaken' : 'flagBase');
+                if (icon) hctx.drawImage(icon, px0 + 2, ry);
+                tx = px0 + 44;
+              }
+              const ty = ry + (rowH - 12) / 2;
+              pft('if_w_10b.pft', sc.abbr, tx, ty, teamCss(sc.team));
+              const s2 = String(sc.score), sw2 = this._pftMeasure('if_g_10b.pft', s2);
+              pft('if_g_10b.pft', s2, px0 + pw - 4 - sw2, ty, '#00ff00');
             }
-            const ty = ry + (rowH - 12) / 2;
-            pft('if_w_10b.pft', sc.abbr, tx, ty, teamCss(sc.team));
-            const s2 = String(sc.score), sw2 = this._pftMeasure('if_g_10b.pft', s2);
-            pft('if_g_10b.pft', s2, px0 + pw - 4 - sw2, ty, '#00ff00');
-          }
+          }, showScores);
         }
       }
 
       // 4. weaponHud (0,404 -> bottom-anchored): CurrentWeaponHud wedge frame, 22 px rows of icon + ammoSh count plate.
-      if (showRecHud || (cam.focus && (cam.focus.weaponId >= 0 || cam.focus.packId >= 0))) {
+      {
+        const hasWeaponHud = showRecHud || (cam.focus && (cam.focus.weaponId >= 0 || cam.focus.packId >= 0));
         const wShapes = scene.weaponShapes || [];
         const pNames = scene.packNames || [];
         const wId = showRecHud
@@ -2259,46 +2377,99 @@
         const wShape = (wId >= 0 && wId < wShapes.length) ? wShapes[wId] : '';
         const pName = (pId >= 0 && pId < pNames.length) ? pNames[pId] : '';
         const rows = [];
-        if (wId >= 0) rows.push({ icon: spr(this._weaponHudKey(wShape)), count: showRecHud ? (hud.ammo < 0 ? -1 : hud.ammo) : null, on: true });
-        if (pId >= 0) rows.push({ icon: spr(this._packHudKey(pName)), count: null, on: true });
-        if (showRecHud) {
-          // Grenades, mines and repair kits share the frame (the released HUD shows them only in the inventory screen)
-          rows.push({ icon: spr('i_grenade'), count: hud.grenades, on: hud.grenades > 0 });
-          rows.push({ icon: spr('i_mine'), count: hud.mines, on: hud.mines > 0 });
-          rows.push({ icon: spr('i_kit'), count: hud.kit, on: hud.kit > 0 });
-        }
-        if (rows.length) {
-        const h = rows.length * 22 + 10, oy = H - h;
-        const off = [2, 8, 8, 2, 24, 2, 30, 8];
-        hctx.fillStyle = 'rgba(1, 1, 1, 0.59)';
-        hctx.beginPath();
-        for (let i = 0; i < 4; i++) hctx[i ? 'lineTo' : 'moveTo'](off[i * 2], oy + off[i * 2 + 1]);
-        for (let i = 3; i >= 0; i--) hctx.lineTo(off[i * 2], oy + h - off[i * 2 + 1]);
-        hctx.closePath(); hctx.fill();
-        hctx.strokeStyle = '#00ff00'; hctx.lineWidth = 1;
-        hctx.beginPath();
-        for (const d of [7, 8, 9]) { hctx.moveTo(0, oy + d + 0.5); hctx.lineTo(d, oy + 0.5); hctx.moveTo(0, oy + h - 1 - d + 0.5); hctx.lineTo(d, oy + h - 0.5); }
-        hctx.stroke();
-        hctx.fillStyle = '#00ff00';
-        hctx.fillRect(7, oy, 10, 2); hctx.fillRect(7, oy + h - 2, 10, 2); hctx.fillRect(0, oy + 7, 2, h - 14);
-        const plate = spr('ammoSh');
-        for (let i = 0; i < rows.length; i++) {
-          const r = rows[i], y = oy + 7 + i * 22;
-          if (r.icon) { hctx.globalAlpha = r.on ? 1 : 0.5; hctx.drawImage(r.icon, 4, y); hctx.globalAlpha = 1; }
-          if (r.count === null) continue;
-          if (plate) hctx.drawImage(plate, 32, y);
-          if (r.count < 0) {
-            const inf = spr(r.on ? 'infinity' : 'infinityOff') || spr('infinity');
-            if (inf) hctx.drawImage(inf, 36, y + 5);
-          } else {
-            const f = r.on ? 'if_g_8.pft' : 'if_dg_8.pft';
-            const txt = String(Math.min(999, r.count)), box = this._pftMeasure(f, '888');
-            pft(f, txt, 34 + Math.floor((box - this._pftMeasure(f, txt)) / 2), y - 1, r.on ? '#00ff00' : '#006400');
+        if (hasWeaponHud) {
+          if (wId >= 0) rows.push({ icon: spr(this._weaponHudKey(wShape)), count: showRecHud ? (hud.ammo < 0 ? -1 : hud.ammo) : null, on: true });
+          if (pId >= 0) rows.push({ icon: spr(this._packHudKey(pName)), count: null, on: true });
+          if (showRecHud) {
+            // Grenades, mines and repair kits share the frame (the released HUD shows them only in the inventory screen)
+            rows.push({ icon: spr('i_grenade'), count: hud.grenades, on: hud.grenades > 0 });
+            rows.push({ icon: spr('i_mine'), count: hud.mines, on: hud.mines > 0 });
+            rows.push({ icon: spr('i_kit'), count: hud.kit, on: hud.kit > 0 });
           }
         }
-        }
+        const h = Math.max(2, rows.length) * 22 + 10, oy = H - h;
+        const ww = rows.some(r => r.count !== null) ? 62 : 34;
+        hudBox('weapon', 'Weapons', 0, oy, ww, h, () => {
+          const off = [2, 8, 8, 2, 24, 2, 30, 8];
+          hctx.fillStyle = 'rgba(1, 1, 1, 0.59)';
+          hctx.beginPath();
+          for (let i = 0; i < 4; i++) hctx[i ? 'lineTo' : 'moveTo'](off[i * 2], oy + off[i * 2 + 1]);
+          for (let i = 3; i >= 0; i--) hctx.lineTo(off[i * 2], oy + h - off[i * 2 + 1]);
+          hctx.closePath(); hctx.fill();
+          hctx.strokeStyle = '#00ff00'; hctx.lineWidth = 1;
+          hctx.beginPath();
+          for (const d of [7, 8, 9]) { hctx.moveTo(0, oy + d + 0.5); hctx.lineTo(d, oy + 0.5); hctx.moveTo(0, oy + h - 1 - d + 0.5); hctx.lineTo(d, oy + h - 0.5); }
+          hctx.stroke();
+          hctx.fillStyle = '#00ff00';
+          hctx.fillRect(7, oy, 10, 2); hctx.fillRect(7, oy + h - 2, 10, 2); hctx.fillRect(0, oy + 7, 2, h - 14);
+          const plate = spr('ammoSh');
+          for (let i = 0; i < rows.length; i++) {
+            const r = rows[i], y = oy + 7 + i * 22;
+            if (r.icon) { hctx.globalAlpha = r.on ? 1 : 0.5; hctx.drawImage(r.icon, 4, y); hctx.globalAlpha = 1; }
+            if (r.count === null) continue;
+            if (plate) hctx.drawImage(plate, 32, y);
+            if (r.count < 0) {
+              const inf = spr(r.on ? 'infinity' : 'infinityOff') || spr('infinity');
+              if (inf) hctx.drawImage(inf, 36, y + 5);
+            } else {
+              const f = r.on ? 'if_g_8.pft' : 'if_dg_8.pft';
+              const txt = String(Math.min(999, r.count)), box = this._pftMeasure(f, '888');
+              pft(f, txt, 34 + Math.floor((box - this._pftMeasure(f, txt)) / 2), y - 1, r.on ? '#00ff00' : '#006400');
+            }
+          }
+        }, rows.length > 0);
+      }
+      if (editMode && cam.firstPerson) {
+        // Expose center reticle as a hideable/movable handle in Edit HUD mode too
+        const rx = Math.round(W * 0.5 - 16), ry = Math.round(H * 0.5 - 16);
+        hudBox('reticle', 'Reticle', rx, ry, 32, 32, () => {}, false);
       }
       hctx.restore();
+
+      // Razor-sharp CSS-pixel Edit HUD overlays (dashed borders, panel titles, and Hide/Show pills)
+      if (editMode && this._hudHandles.length) {
+        hctx.save();
+        for (const hd of this._hudHandles) {
+          hctx.fillStyle = hd.hidden ? 'rgba(18, 22, 24, 0.55)' : 'rgba(20, 42, 34, 0.22)';
+          hctx.fillRect(hd.bx, hd.by, hd.bw, hd.bh);
+          hctx.strokeStyle = hd.hidden ? 'rgba(190, 140, 120, 0.85)' : 'rgba(116, 232, 184, 0.92)';
+          hctx.lineWidth = 1.5;
+          hctx.setLineDash([4, 3]);
+          hctx.strokeRect(hd.bx + 0.75, hd.by + 0.75, hd.bw - 1.5, hd.bh - 1.5);
+          hctx.setLineDash([]);
+
+          // Top bar inside/above box: label + Hide/Show pill
+          const pillText = hd.hidden ? 'Show' : 'Hide';
+          hctx.font = 'bold 11px "Segoe UI", sans-serif';
+          const pillW = Math.ceil(hctx.measureText(pillText).width) + 12;
+          const pillH = 17;
+          const pillX = Math.round(hd.bx + hd.bw - pillW - 2);
+          const pillY = Math.round(hd.by + 2);
+          hd.toggleRect = { x: pillX, y: pillY, w: pillW, h: pillH };
+
+          // Label badge on top-left
+          const lblW = Math.min(hd.bw - pillW - 6, Math.ceil(hctx.measureText(hd.label).width) + 8);
+          if (lblW >= 24) {
+            hctx.fillStyle = 'rgba(10, 16, 18, 0.82)';
+            hctx.fillRect(hd.bx + 2, hd.by + 2, lblW, pillH);
+            hctx.fillStyle = hd.hidden ? '#d8b0a0' : '#b7f5dc';
+            hctx.textAlign = 'left';
+            hctx.textBaseline = 'middle';
+            hctx.fillText(hd.label, hd.bx + 6, hd.by + 2 + pillH * 0.5, lblW - 8);
+          }
+          // Toggle button pill
+          hctx.fillStyle = hd.hidden ? 'rgba(84, 46, 38, 0.92)' : 'rgba(24, 58, 46, 0.92)';
+          hctx.strokeStyle = hd.hidden ? 'rgba(240, 160, 130, 0.8)' : 'rgba(130, 224, 188, 0.8)';
+          hctx.lineWidth = 1;
+          hctx.fillRect(pillX, pillY, pillW, pillH);
+          hctx.strokeRect(pillX + 0.5, pillY + 0.5, pillW - 1, pillH - 1);
+          hctx.fillStyle = '#f2faf6';
+          hctx.textAlign = 'center';
+          hctx.textBaseline = 'middle';
+          hctx.fillText(pillText, pillX + pillW * 0.5, pillY + pillH * 0.5);
+        }
+        hctx.restore();
+      }
 
       // Out-of-scope notice when focusing a player currently outside the recorder's network visibility radius
       if (cam.outOfScope && !isExport) {

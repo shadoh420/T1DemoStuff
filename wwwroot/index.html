@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>T1 Demo Studio</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="studio.css?v=4">
+  <link rel="stylesheet" href="studio.css?v=5">
   <script defer src="backend.js?v=2"></script>
   <script defer src="heatmap2d.js?v=3"></script>
-  <script defer src="renderer3d.js?v=6"></script>
+  <script defer src="renderer3d.js?v=7"></script>
   <script defer src="audio.js?v=4"></script>
-  <script defer src="studio.js?v=6"></script>
+  <script defer src="studio.js?v=7"></script>
 </head>
 <body>
   <header>
@@ -70,6 +70,12 @@
             <div class="loading-track"><div id="loadingFill"></div></div>
           </div>
         </div>
+        <div class="hud-edit-bar" id="hudEditBar" hidden>
+          <span>Edit HUD: drag panels to move · click Hide/Show (or right-click) to toggle</span>
+          <button id="hudShowAll" title="Unhide all HUD panels">Show all</button>
+          <button id="hudReset" title="Restore all HUD panels to stock Tribes 1 positions">Reset layout</button>
+          <button id="hudDone" title="Exit HUD edit mode (Esc)">Done</button>
+        </div>
         <div class="fs-bar" id="fsBar">
           <button id="fsPlay" title="Play or pause (Space)">Play</button>
           <button id="fsBack" title="Back 5 seconds (Left)">−5 s</button>
@@ -121,6 +127,7 @@
         <button id="theater" title="Larger theater view with all controls visible (T)">Theater</button>
         <button id="fullscreen" title="Fullscreen playback (F; Esc exits)">Fullscreen</button>
         <label class="chk"><input id="showHud" type="checkbox" checked> HUD</label>
+        <button id="editHud" title="Drag HUD elements to move them or hide individual panels">Edit HUD</button>
         <label class="chk"><input id="showLabels" type="checkbox" checked> IFF</label>
         <label class="chk"><input id="showTrails" type="checkbox"> Trails</label>
         <label class="chk"><input id="showProjectiles" type="checkbox" checked> Projectiles</label>

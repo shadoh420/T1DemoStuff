@@ -493,10 +493,53 @@ el('mapColor').onchange = () => { if (isRoute2D()) renderCurrentView(); };
 el('mapTeam').onchange = () => { if (isRoute2D()) renderCurrentView(); };
 el('fov').oninput = () => { renderer3d.fov = Number(el('fov').value); renderCurrentView(); };
 el('resetCam').onclick = () => { if (!demo) return; renderer3d.resetCamera(demo); renderCurrentView(); };
-el('showHud').onchange = () => { renderer3d.showHud = el('showHud').checked; renderCurrentView(); };
+el('showHud').onchange = () => {
+  renderer3d.showHud = el('showHud').checked;
+  if (!renderer3d.showHud && renderer3d.editHud) setEditHudMode(false);
+  renderCurrentView();
+};
 el('showLabels').onchange = () => { renderer3d.showLabels = el('showLabels').checked; renderCurrentView(); };
 el('showTrails').onchange = () => { renderer3d.showTrails = el('showTrails').checked; renderCurrentView(); };
 el('showProjectiles').onchange = () => { renderer3d.showProjectiles = el('showProjectiles').checked; renderCurrentView(); };
+
+// Customizable Tribes 1 HUD layout (drag & drop + per-panel hide, saved in localStorage)
+function saveHudLayout() {
+  try { localStorage.setItem('t1studio.hudLayout', JSON.stringify(renderer3d.hudLayout || {})); } catch {}
+}
+try {
+  const savedHud = JSON.parse(localStorage.getItem('t1studio.hudLayout') || '{}');
+  if (savedHud && typeof savedHud === 'object') renderer3d.hudLayout = savedHud;
+} catch {}
+renderer3d.onHudLayoutChanged = saveHudLayout;
+function setEditHudMode(on) {
+  if (on && !renderer3d.showHud) {
+    renderer3d.showHud = true;
+    el('showHud').checked = true;
+  }
+  renderer3d.editHud = !!on;
+  document.body.classList.toggle('hud-editing', !!on);
+  if (el('editHud')) {
+    el('editHud').textContent = on ? 'Done HUD' : 'Edit HUD';
+    el('editHud').setAttribute('aria-pressed', String(!!on));
+  }
+  if (el('hudEditBar')) el('hudEditBar').hidden = !on;
+  if (!on) hudCanvas.style.cursor = '';
+  renderCurrentView();
+}
+if (el('editHud')) el('editHud').onclick = () => setEditHudMode(!renderer3d.editHud);
+if (el('hudDone')) el('hudDone').onclick = () => setEditHudMode(false);
+if (el('hudShowAll')) el('hudShowAll').onclick = () => {
+  for (const id of Object.keys(renderer3d.hudLayout)) {
+    if (renderer3d.hudLayout[id]) renderer3d.hudLayout[id].hidden = false;
+  }
+  saveHudLayout();
+  renderCurrentView();
+};
+if (el('hudReset')) el('hudReset').onclick = () => {
+  renderer3d.hudLayout = {};
+  saveHudLayout();
+  renderCurrentView();
+};
 el('toggleSource').onclick = () => {
   if (!demo?.url) return;
   pause();
@@ -623,6 +666,9 @@ document.addEventListener('keydown', e => {
   if (document.fullscreenElement) {
     if (e.key === 'Escape') { document.exitFullscreen().catch(() => {}); return; }
     wakeFsBar();
+  } else if (e.key === 'Escape' && renderer3d.editHud) {
+    setEditHudMode(false);
+    return;
   }
   if (!demo) return;
   const inFreeViewport = renderer3d.mode === 'free' && e.target === hudCanvas;
