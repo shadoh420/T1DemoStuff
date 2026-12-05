@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO.Compression;
 using System.Runtime.Versioning;
 using System.Text;
+using System.Text.RegularExpressions;
 using ArenaPrototype.MapCompatibility.Tribes.Formats;
 
 record AudioCueMix(double TimeSec, string File, float Gain, float Pan);
@@ -276,6 +277,10 @@ sealed class TribesGameFiles
         }
 
         // Priority order: mission TED, matching map volume, demo-referenced visual volumes, then stock volumes.
+        // The mission's TedFile volume holds its terrain even when the names differ (FeudingNeighbors.ted
+        // holds Rasputin.dtf, and Lith.ted is another mission's archive).
+        string missionTed = volList.FirstOrDefault(v => v.EndsWith(".ted", StringComparison.OrdinalIgnoreCase));
+        if (missionTed != null) TryAddArchive(missionTed, isTed: true);
         if (!string.IsNullOrEmpty(tedFile))
         {
             TryAddArchive(tedFile, isTed: true);
@@ -289,7 +294,9 @@ sealed class TribesGameFiles
             if (v.EndsWith(".ted", StringComparison.OrdinalIgnoreCase)) continue;
             TryAddArchive(v);
         }
-        foreach (var fallback in new[] { "Interface.vol", "Entities.vol", "fonts.vol", "human1DML.vol", "lushDML.vol", "lushTerrain.vol", "lushWorld.vol", "desertDML.vol", "desertTerrain.vol", "iceDML.vol", "iceTerrain.vol", "alienDML.vol", "alienTerrain.vol" })
+        foreach (var fallback in new[] { "Interface.vol", "Entities.vol", "fonts.vol", "human1DML.vol", "lushDML.vol", "lushTerrain.vol", "lushWorld.vol", "desertDML.vol", "desertTerrain.vol", "iceDML.vol", "iceTerrain.vol", "alienDML.vol", "alienTerrain.vol",
+            // Stock shapes borrow other biomes' bitmaps: steamvent* uses mudTerrain, tcol1..8 titanDML.
+            "mudTerrain.vol", "titanDML.vol", "savanaDML.vol", "mudDML.vol", "marsDML.vol", "marsTerrain.vol" })
             TryAddArchive(fallback);
 
         if (mounts.Count == 0)
@@ -569,6 +576,16 @@ sealed class TribesGameFiles
 
         string stem = Path.GetFileNameWithoutExtension(tedName.Replace('\\', '/'));
         string dtfName = stem + ".dtf";
+        if (!session.Catalog.TryRead(dtfName, out _, out _))
+        {
+            // A mission .ted's terrain need not share its name (FeudingNeighbors.ted holds rasputin.dtf):
+            // take the .dtf from the earliest mount, which is the mission's own .ted.
+            string inner = session.Catalog.ListPaths()
+                .Where(p => p.EndsWith(".dtf", StringComparison.OrdinalIgnoreCase))
+                .Select(p => session.Catalog.TryRead(p, out var r, out _) ? (Path: p, r.MountOrdinal) : (Path: p, MountOrdinal: int.MaxValue))
+                .OrderBy(e => e.MountOrdinal).Select(e => e.Path).FirstOrDefault();
+            if (inner != null) dtfName = inner;
+        }
         if (!TribesTerrainPlanBuilder.TryBuild(
             session.Catalog, dtfName, session.PalettePath,
             materialDetailIndex: 0, chunkSquares: 32,
@@ -726,8 +743,14 @@ sealed class TribesGameFiles
         string cacheKey = $"interior|{sessionKey}|{disPath}";
         if (_meshCache.TryGetValue(cacheKey, out var cached)) return cached;
 
+        // Custom maps place pre-lit instances of stock buildings (lrock3.1.dis, esmblock.2.dis) whose lit copy
+        // ships only in the map's own volume: without it, draw the stock unlit building.
+        string buildPath = disPath;
+        var lit = Regex.Match(disPath, @"^(.+)\.\d+\.dis$", RegexOptions.IgnoreCase);
+        if (lit.Success && !session.Catalog.TryRead(disPath, out _, out _) && session.Catalog.TryRead(lit.Groups[1].Value + ".dis", out _, out _))
+            buildPath = lit.Groups[1].Value + ".dis";
         if (!TribesInteriorPlanBuilder.TryBuild(
-            session.Catalog, disPath, session.PalettePath,
+            session.Catalog, buildPath, session.PalettePath,
             stateIndex: 0, projectedPixels: 100000, materialDetailIndex: 0, includeCollision: false,
             out var plan, out var diag))
         {
@@ -797,7 +820,7 @@ sealed class TribesGameFiles
         if (plan.Materials != null)
         {
             foreach (var slot in plan.Materials.Slots)
-                matInfo[slot.MaterialIndex] = DescribeMaterial(slot, normalized);
+                matInfo[slot.MaterialIndex] = DescribeMaterial(slot, normalized, shape: true);
         }
 
         // Rigid shapes (players, weapons, most items) export part-space vertices + real DTS sequence
@@ -1184,11 +1207,15 @@ sealed class TribesGameFiles
         }
         else if ((bareLower.StartsWith("smoke") || bareLower.StartsWith("rsmoke")) && pixels.All(p => p.Alpha == 255))
         {
+            // Alpha from luminance over the bitmap's own peak: the dark rsmoke01 (peak ~36) would cap at alpha 29 over a fixed 190.
+            int peak = 0;
+            foreach (var px in pixels) peak = Math.Max(peak, Math.Max(px.Red, Math.Max(px.Green, px.Blue)));
+            int span = Math.Clamp(peak - 14, 1, 190);
             for (int i = 0; i < pixels.Length; i++)
             {
                 var px = pixels[i];
                 int lum = Math.Max(px.Red, Math.Max(px.Green, px.Blue));
-                byte a = (byte)Math.Clamp((lum - 14) * 255 / 190, 0, 220);
+                byte a = (byte)Math.Clamp((lum - 14) * 255 / span, 0, 220);
                 pixels[i] = new TribesRgba32(px.Red, px.Green, px.Blue, a);
             }
         }
@@ -1385,12 +1412,14 @@ sealed class TribesGameFiles
         return outPx;
     }
 
-    static (string Path, byte Flags, bool Skip) DescribeMaterial(TribesInteriorMaterialSlot slot, string owner)
+    // Flags: 1 colour-key cutout, 2 additive, 4 translucent, 8 unlit (self-illuminated: no sun or ambient shading).
+    static (string Path, byte Flags, bool Skip) DescribeMaterial(TribesInteriorMaterialSlot slot, string owner, bool shape = false)
     {
         var mat = slot.Material;
         int mode = mat != null ? (mat.Flags & 0x0f) : 3;
         if (mode == 0) return ("", 0, true); // null/invisible material
-        byte flags = 0;
+        // Shape materials with ShadingNone are self-lit (lights, screens, flashes); interiors keep their light maps.
+        byte flags = (byte)(shape && mat != null && (mat.Flags & 0x0700) == 0x0100 ? 8 : 0);
         if (slot.Frames.Count > 0)
         {
             var frame = slot.Frames[0];
@@ -1668,6 +1697,14 @@ sealed class TribesGameFiles
                 _audioCache[clean] = (bytes, mime);
                 return true;
             }
+        }
+
+        // 2b. A bare voice clip (oops1, taunt10, dsgst1, thanks...) from a message without a sender's pack: male1.
+        if (voicePack == null && _audioMounts.TryGetValue("male1", out var m1cat) &&
+            TryFromCatalog(m1cat, new[] { $"male1.w{stem}.wav", $"male1.{stem}.wav" }, out bytes, out mime))
+        {
+            _audioCache[clean] = (bytes, mime);
+            return true;
         }
 
         // 3. Loose files in base\voices or base\sound

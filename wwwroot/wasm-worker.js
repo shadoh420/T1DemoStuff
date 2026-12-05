@@ -346,6 +346,9 @@ self.addEventListener('message', async ev => {
       await loadManifest();
       const { volumes = [], palette = '', ted = '' } = msg;
       const reqs = [];
+      // The mission's TedFile volume holds its terrain even when named differently (FeudingNeighbors.ted: Rasputin.dtf).
+      const missionTed = volumes.find(v => v && /\.ted$/i.test(v));
+      if (missionTed) reqs.push({ name: missionTed, isTed: true });
       if (ted) {
         reqs.push({ name: ted, isTed: true });
         const stem = bareName(ted).replace(/\.[^.]+$/, '');
@@ -355,7 +358,8 @@ self.addEventListener('message', async ev => {
         if (!v || isAudioVolume(v) || /\.ted$/i.test(v)) continue;
         reqs.push({ name: v, isTed: false });
       }
-      for (const core of ['Interface.vol', 'Entities.vol', 'fonts.vol', 'human1DML.vol']) {
+      // mudTerrain (steamvent*) and titanDML (tcol*) bitmaps are borrowed by stock shapes on any biome.
+      for (const core of ['Interface.vol', 'Entities.vol', 'fonts.vol', 'human1DML.vol', 'mudTerrain.vol', 'titanDML.vol']) {
         reqs.push({ name: core, isTed: false });
       }
       const palPrefix = (String(palette || '').match(/^([a-z0-9_]+)\./i)?.[1] || 'lush').toLowerCase();
@@ -422,7 +426,12 @@ self.addEventListener('message', async ev => {
     if (op === 'loadAudio') {
       await ensureAudioArchivesFor(msg.name);
       const api = await bootWasm(0);
-      const bytes = api.ReadAudio(msg.name);
+      let bytes = api.ReadAudio(msg.name);
+      // A bare voice clip missing from sound.vol falls back to the male1 pack (fetched only then).
+      if ((!bytes || !bytes.length) && !String(msg.name || '').includes('/')) {
+        await ensureHostedArchives([{ name: 'male1.vol', isTed: false }], 0);
+        bytes = api.ReadAudio(msg.name);
+      }
       if (!bytes || !bytes.length) { self.postMessage({ id, ok: true, value: null }); return; }
       const buf = bytes.slice().buffer;
       self.postMessage({ id, ok: true, value: buf }, [buf]);

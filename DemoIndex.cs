@@ -243,6 +243,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
         string palette = null;
         string skyDml = null;
         SceneTerrain terrain = null;
+        int terrainMission = 0;
         SceneSun sun = null;
         float[] skyColor = null, hazeColor = null;
         float minX = float.PositiveInfinity, minY = float.PositiveInfinity, minZ = float.PositiveInfinity;
@@ -344,7 +345,8 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
             if (string.IsNullOrWhiteSpace(wav)) return -1;
             string clean = wav.Trim().Replace('\\', '/');
             if (clean.StartsWith('"') && clean.EndsWith('"') && clean.Length >= 2) clean = clean[1..^1];
-            if (string.IsNullOrWhiteSpace(clean)) return -1;
+            // "~w.wav" (a script's empty sound variable) names no file.
+            if (Path.GetFileNameWithoutExtension(clean).Trim('.').Trim().Length == 0) return -1;
             if (!soundFileIndex.TryGetValue(clean, out int id))
             {
                 id = soundFiles.Count;
@@ -368,10 +370,15 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
             lx = ly = lz = 0;
             return false;
         }
+        var lastCueMs = new Dictionary<int, uint>();
         void AddSoundCue(uint ms, string wav, int kind, float x, float y, float z, double gain)
         {
             int sid = SoundFileId(wav);
             if (sid < 0) return;
+            // The same file fired again within 38 ms (inventory buy bursts, ricochet stacks) is one cue:
+            // stacked copies only clip and use up the export's cue budget.
+            if (lastCueMs.TryGetValue(sid, out uint lastMs) && ms >= lastMs && ms - lastMs < 38) return;
+            lastCueMs[sid] = ms;
             sounds.Add(new[] { (double)ms, sid, kind, R2(x), R2(y), R2(z), R2(gain) });
         }
 
@@ -477,9 +484,10 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
             {
                 string w = wavMatch.Groups[1].Value;
                 // Chat sounds are the sender's voice pack; a sender lost from the roster (damaged recording) gets
-                // male1, as voice events do.
-                string cueName = kind == "Chat" && !w.Contains('/')
-                    ? $"{(string.IsNullOrWhiteSpace(senderVoice) ? "male1" : senderVoice)}/{w}" : w;
+                // male1, as voice events do. Type 4 (team voice) clips from a known sender are that pack too.
+                string cueName = w.Contains('/') ? w
+                    : kind == "Chat" ? $"{(string.IsNullOrWhiteSpace(senderVoice) ? "male1" : senderVoice)}/{w}"
+                    : msgType == 4 && !string.IsNullOrWhiteSpace(senderVoice) ? $"{senderVoice}/{w}" : w;
                 AddSoundCue(time, cueName, 0, 0, 0, 0, kind == "Chat" ? 0.85 : 0.80);
             }
             string rawText = StripWave(text);
@@ -659,12 +667,22 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
             {
                 if (g == null) continue;
                 currentGhosts.Add(g);
-                if (g.Class == "SimVolume" && !string.IsNullOrWhiteSpace(g.Name) && volumeSet.Add(g.Name))
-                    volumes.Add(g.Name);
+                // The scene draws the first mission's terrain: its palette and volumes come from the same mission
+                // (a later mission's palette or .vol set on that terrain renders it as rainbow static).
+                bool sceneMission = terrain == null || stream.MissionResets == terrainMission;
+                if (g.Class == "SimVolume" && !string.IsNullOrWhiteSpace(g.Name))
+                {
+                    if (sceneMission && volumeSet.Add(g.Name)) volumes.Add(g.Name);
+                }
                 else if (g.Class == "SimPalette" && !string.IsNullOrWhiteSpace(g.Name))
-                    palette = g.Name;
+                {
+                    if (sceneMission || palette == null) palette = g.Name;
+                }
                 else if (g.Class == "SimTerrain" && !string.IsNullOrWhiteSpace(g.Name) && terrain == null)
+                {
                     terrain = new SceneTerrain(g.Name, g.X, g.Y, stream.TerrainVisibleDistance, stream.TerrainHazeDistance);
+                    terrainMission = stream.MissionResets;
+                }
                 else if (g.Sky != null)
                 {
                     if (skyDml == null && !string.IsNullOrWhiteSpace(g.Sky.Dml)) skyDml = g.Sky.Dml;

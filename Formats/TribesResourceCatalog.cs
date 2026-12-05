@@ -146,7 +146,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
         ITribesResourceSource,
         IDisposable
     {
-        public const int MaximumMounts = 16;
+        public const int MaximumMounts = 32;
         public const int MaximumIndexedFiles = 16384;
         public const int MaximumArchiveEntries = 32768;
         public const long MaximumAggregateSourceBytes =
@@ -184,7 +184,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
             if (supplied == null || supplied.Length == 0 ||
                 supplied.Length > MaximumMounts || supplied.Any(item => item == null))
                 return Fail(TribesDiagnosticCode.InvalidMount, "mounts",
-                    "1..16 explicit mounts", supplied == null ? "null" :
+                    "1.." + Number(MaximumMounts) + " explicit mounts", supplied == null ? "null" :
                     Number(supplied.Length), out diagnostic);
 
             TribesMountDefinition[] ordered = supplied

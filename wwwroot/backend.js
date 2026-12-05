@@ -14,7 +14,7 @@
 
   function ensureWorker() {
     if (worker) return worker;
-    const url = new URL('wasm-worker.js?v=2', document.baseURI);
+    const url = new URL('wasm-worker.js?v=3', document.baseURI);
     worker = new Worker(url, { type: 'module' });
     worker.onmessage = ev => {
       const msg = ev.data || {};

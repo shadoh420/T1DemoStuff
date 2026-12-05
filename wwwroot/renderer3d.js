@@ -572,6 +572,28 @@
     return out;
   }
 
+  // Repair gun, targeting laser and ELF gun (shotgun.dts) fire beams: no gunshot muzzle flash.
+  const isBeamWeapon = shapeKey => /^(repairgun|paintgun|shotgun)(\.dts)?$/.test(shapeKey);
+
+  // Static shapes as they stand in play: a one-shot "deploy" (deployables) or "power" (base turrets) held at its
+  // end, except mine.dts, which stands on its legs at deploy 0 (its end buries it); a cyclic power, ambient or idle
+  // (radars, generators, solar panels, flags) runs on the clock. Otherwise the rest pose (null).
+  // ponytail: one sequence per shape, since each exported pose holds a single thread; a deployable with its own
+  // cyclic thread shows deployed and still.
+  function staticPose(anim, shapeKey, timeSec) {
+    if (!anim) return null;
+    const seqs = anim.sequences;
+    const deploy = seqs.get('deploy');
+    if (deploy && !deploy.cyclic) return samplePose(anim, 'deploy', /^mine(\.dts)?$/.test(shapeKey) ? 0 : deploy.duration);
+    const power = seqs.get('power');
+    if (power && !power.cyclic) return samplePose(anim, 'power', power.duration);
+    for (const name of ['power', 'ambient', 'idle']) {
+      const s = seqs.get(name);
+      if (s && s.cyclic) return samplePose(anim, name, timeSec);
+    }
+    return null;
+  }
+
   function parseTerrainBinary(buf) {
     const dv = new DataView(buf);
     let p = 0;
@@ -676,6 +698,7 @@
       uniform sampler2D uTex;
       uniform vec3 uSunDir, uSunCol, uAmbCol, uFogColor, uTint;
       uniform float uFogStart, uFogEnd, uAlphaCutout;
+      uniform float uAdditive, uUnlit; // uAdditive: batch flag 2; uUnlit: flag 8 (ShadingNone) or 2 (additive glows are self-lit)
       varying vec2 vUv;
       varying vec3 vNormal;
       varying float vDist;
@@ -685,7 +708,9 @@
         vec4 tex = texture2D(uTex, vUv);
         if (uAlphaCutout > 0.0 && tex.a < uAlphaCutout) discard;
         vec3 lit;
-        if (vLight.x >= 0.0) {
+        if (uUnlit > 0.5) {
+          lit = tex.rgb * uTint;
+        } else if (vLight.x >= 0.0) {
           // Stock terrain: texture times the baked light map (sun and ambient are in it)
           lit = tex.rgb * uTint * vLight;
         } else {
@@ -696,7 +721,8 @@
           lit = tex.rgb * uTint * clamp(light, 0.45, 1.38);
         }
         float fog = clamp((vDist - uFogStart) / max(1.0, uFogEnd - uFogStart), 0.0, 1.0);
-        gl_FragColor = vec4(mix(lit, uFogColor, fog), tex.a);
+        // Additive (ONE, ONE) glows fade out into the fog: mixing toward the fog colour would add it on top.
+        gl_FragColor = uAdditive > 0.5 ? vec4(lit * (1.0 - fog), tex.a) : vec4(mix(lit, uFogColor, fog), tex.a);
       }`);
 
     // 3. Untextured color / line shader (trails, beams, explosions, fallback markers)
@@ -812,7 +838,7 @@
         part: gl.getAttribLocation(texProg, 'aPart')
       },
       texU: getU(texProg, ['uModelPos', 'uModelRot', 'uEye', 'uRight', 'uUp', 'uForward', 'uScale', 'uClip', 'uParts', 'uSkinned',
-        'uSunDir', 'uSunCol', 'uAmbCol', 'uFogColor', 'uFogStart', 'uFogEnd', 'uTex', 'uTint', 'uAlphaCutout', 'uLightMap']),
+        'uSunDir', 'uSunCol', 'uAmbCol', 'uFogColor', 'uFogStart', 'uFogEnd', 'uTex', 'uTint', 'uAlphaCutout', 'uLightMap', 'uAdditive', 'uUnlit']),
       colProg,
       colAttr: [gl.getAttribLocation(colProg, 'aPos'), gl.getAttribLocation(colProg, 'aColor')],
       colU: getU(colProg, ['uEye', 'uRight', 'uUp', 'uForward', 'uScale', 'uPointSize', 'uFogColor', 'uFogStart', 'uFogEnd']),
@@ -1715,6 +1741,8 @@
       const { gl, texAttr, texU } = this.gpu;
       gl.bindTexture(gl.TEXTURE_2D, this._resolveTexture(b.texName, normSkin));
       gl.uniform1f(texU.uAlphaCutout, (b.flags & 1) ? 0.45 : 0.0);
+      gl.uniform1f(texU.uAdditive, (b.flags & 2) ? 1.0 : 0.0);
+      gl.uniform1f(texU.uUnlit, (b.flags & 10) ? 1.0 : 0.0);
       gl.bindBuffer(gl.ARRAY_BUFFER, (frame >= 0 && b.frameVbos) ? b.frameVbos[frame] : b.vbo);
       gl.enableVertexAttribArray(texAttr.pos);
       gl.vertexAttribPointer(texAttr.pos, 3, gl.FLOAT, false, 36, 0);
@@ -1947,8 +1975,8 @@
       this._drawTexturedMesh(wm.batches, pos, rot, '', [1, 1, 1], wPose);
       this._flushTranslucent();
 
-      // Brief additive muzzle flash at weapon tip on shot
-      if (fireAge < 0.085) {
+      // Brief additive muzzle flash at weapon tip on shot (beam weapons fire no shell)
+      if (fireAge < 0.085 && !isBeamWeapon(wk)) {
         const mfAlpha = (1 - fireAge / 0.085) * 0.9;
         const mz = nodeMatrix(wm.anim, wPose, 'dummy muzzle');
         const tip = mz ? add(pos, mat3Apply(rot, [mz[3], mz[7], mz[11]])) : [pos[0] - 0.01, pos[1] + 0.48, pos[2] + 0.18];
@@ -2267,7 +2295,13 @@
         const cssOf = t => t === 0 ? '#ffffff' : (t === 1 || t === 4) ? '#ff2020' : t === 3 ? '#00ff00' : '#ffff00';
         const fh = name => (this._hudFonts.get(name) || {}).height || 13;
         const lines = 5, lh = fh('if_w_10b.pft');
-        const chatW = Math.min(370, W - 1), chatX = Math.min(195, W - chatW), chatH = lines * lh + 6;
+        // Narrow views keep it clear of the health/energy bezels (130 wide) and the sensor (W - 144): shift left,
+        // then narrow; narrower still, drop under the energy bar. The stock spot is unchanged from W = 715 up.
+        const sensorLeft = W - 150;
+        let chatX = Math.max(134, Math.min(195, sensorLeft - 370)), chatY = 11;
+        let chatW = Math.min(370, sensorLeft - chatX);
+        if (chatW < 180) { chatX = 0; chatY = 70; chatW = Math.min(370, W - 68); }
+        const chatH = lines * lh + 6;
         const rows = [];
         if (demo.marks && demo.marks.length) {
           for (let i = demo.marks.length - 1; i >= 0 && rows.length < lines; i--) {
@@ -2281,14 +2315,14 @@
             for (let r = wrapped.length - 1; r >= 0 && rows.length < lines; r--) rows.push({ text: wrapped[r], type: m.msgType });
           }
         }
-        hudBox('chat', 'Chat', chatX, 11, chatW, chatH, () => {
+        hudBox('chat', 'Chat', chatX, chatY, chatW, chatH, () => {
           hctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
-          hctx.fillRect(chatX, 11, chatW, chatH);
-          this._hudBracket(hctx, chatX, 11, 4, 11 + chatH - 1);
-          this._hudBracket(hctx, chatX + chatW - 1, 11, -4, 11 + chatH - 1);
+          hctx.fillRect(chatX, chatY, chatW, chatH);
+          this._hudBracket(hctx, chatX, chatY, 4, chatY + chatH - 1);
+          this._hudBracket(hctx, chatX + chatW - 1, chatY, -4, chatY + chatH - 1);
           hctx.save();
-          hctx.beginPath(); hctx.rect(chatX, 11, chatW, chatH); hctx.clip();
-          let y = 11 + chatH - 6;
+          hctx.beginPath(); hctx.rect(chatX, chatY, chatW, chatH); hctx.clip();
+          let y = chatY + chatH - 6;
           for (const row of rows) y -= fh(fontOf(row.type));
           for (let r = rows.length - 1; r >= 0; r--) {
             pft(fontOf(rows[r].type), rows[r].text, chatX + 10, y, cssOf(rows[r].type));
@@ -2362,7 +2396,11 @@
         if (showScores || editMode) {
           const rowH = scene._hasFlagCarry ? 40 : 16, pw = scene._hasFlagCarry ? 96 : 64;
           const boxH = rowH * Math.max(2, scores.length) + 4;
-          const px0 = W - pw, py0 = Math.max(4, Math.min(y0 + 64 + 4, H - boxH - 4));
+          // Under the compass where it fits; on a short view, beside it (clamped up, it would cover the compass).
+          const compY = Math.min(y0, Math.max(0, H - 64));
+          const below = compY + 68 + boxH + 4 <= H;
+          const px0 = below ? W - pw : W - 68 - pw;
+          const py0 = below ? compY + 68 : Math.max(4, Math.min(compY, H - boxH - 4));
           hudBox('scores', 'Scores', px0, py0, pw, boxH, () => {
             const carriers = new Set(livePlayers.filter(p => p.hasFlag).map(p => p.team));
             hctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
@@ -2465,19 +2503,25 @@
           hctx.font = 'bold 11px "Segoe UI", sans-serif';
           const pillW = Math.ceil(hctx.measureText(pillText).width) + 12;
           const pillH = 17;
+          // Panels whose text starts at the top (chat lines, score rows) carry the bar just outside: below, else above.
+          let barY = hd.by + 2;
+          if (hd.id === 'chat' || hd.id === 'scores') {
+            if (hd.by + hd.bh + 2 + pillH <= cssH) barY = hd.by + hd.bh + 2;
+            else if (hd.by - pillH - 2 >= 0) barY = hd.by - pillH - 2;
+          }
           const pillX = Math.round(hd.bx + hd.bw - pillW - 2);
-          const pillY = Math.round(hd.by + 2);
+          const pillY = Math.round(barY);
           hd.toggleRect = { x: pillX, y: pillY, w: pillW, h: pillH };
 
           // Label badge on top-left
           const lblW = Math.min(hd.bw - pillW - 6, Math.ceil(hctx.measureText(hd.label).width) + 8);
           if (lblW >= 24) {
             hctx.fillStyle = 'rgba(10, 16, 18, 0.82)';
-            hctx.fillRect(hd.bx + 2, hd.by + 2, lblW, pillH);
+            hctx.fillRect(hd.bx + 2, pillY, lblW, pillH);
             hctx.fillStyle = hd.hidden ? '#d8b0a0' : '#b7f5dc';
             hctx.textAlign = 'left';
             hctx.textBaseline = 'middle';
-            hctx.fillText(hd.label, hd.bx + 6, hd.by + 2 + pillH * 0.5, lblW - 8);
+            hctx.fillText(hd.label, hd.bx + 6, pillY + pillH * 0.5, lblW - 8);
           }
           // Toggle button pill
           hctx.fillStyle = hd.hidden ? 'rgba(84, 46, 38, 0.92)' : 'rgba(24, 58, 46, 0.92)';
@@ -2625,8 +2669,11 @@
       const rawSky = scene.skyColor;
       const rawHaze = scene.hazeColor;
       const brightEnough = c => c && (c[0] + c[1] + c[2]) > 0.15;
-      const skyCol = brightEnough(rawSky) ? rawSky : [0.28, 0.46, 0.68];
-      const hazeCol = brightEnough(rawHaze) ? rawHaze : [0.58, 0.67, 0.72];
+      // Zeroed colours on a night or dusk mission (palette alien.night.ppl, sky nightsky.dml) get a dark fallback.
+      const timeOfDay = `${scene.palette || ''} ${scene.skyDml || ''}`.toLowerCase();
+      const night = timeOfDay.includes('night'), dusk = !night && timeOfDay.includes('dusk');
+      const skyCol = brightEnough(rawSky) ? rawSky : night ? [0.03, 0.04, 0.09] : dusk ? [0.24, 0.20, 0.32] : [0.28, 0.46, 0.68];
+      const hazeCol = brightEnough(rawHaze) ? rawHaze : night ? [0.07, 0.08, 0.13] : dusk ? [0.46, 0.34, 0.34] : [0.58, 0.67, 0.72];
       const az = scene.sun?.azimuth ?? 0.8;
       const inc = scene.sun?.incidence ?? 0.75;
       const sunDir = [Math.cos(inc) * Math.sin(az), Math.cos(inc) * Math.cos(az), Math.max(0.32, Math.sin(inc))];
@@ -2639,9 +2686,10 @@
       const terVis = scene.terrain?.visibleDistance || 1400;
       const terHaze = scene.terrain?.hazeDistance || 0;
       const fogEnd = wideCam ? Math.max(2600, terVis) : Math.max(280, terVis);
-      const fogStart = wideCam
+      // At least a short fade: haze 290 against visibility 300 (StoneDust) would be a 10 m wall.
+      const fogStart = Math.min(fogEnd - Math.max(40, fogEnd * 0.18), wideCam
         ? Math.min(fogEnd - 300, Math.max(650, terHaze))
-        : (terHaze > 0 && terHaze < fogEnd ? terHaze : Math.max(120, fogEnd * 0.55));
+        : (terHaze > 0 && terHaze < fogEnd ? terHaze : Math.max(120, fogEnd * 0.55)));
 
       const dynTris = [];
       const dynLines = [];
@@ -2725,7 +2773,8 @@
             } else {
               const mesh = this._shapes.get(key) || this._shapes.get(key + '.dts');
               if (mesh) {
-                this._drawTexturedMesh(mesh.batches, [s.x, s.y, s.z], tribesEulerMat3(s.rotX || 0, s.rotY || 0, s.rotZ || 0));
+                this._drawTexturedMesh(mesh.batches, [s.x, s.y, s.z], tribesEulerMat3(s.rotX || 0, s.rotY || 0, s.rotZ || 0),
+                  '', [1, 1, 1], staticPose(mesh.anim, key, timeSec));
               } else if (!this.assetStats.active) {
                 const col = s.team >= 0 ? teamRgb(s.team).map(v => v * 0.8) : [0.5, 0.6, 0.58];
                 pushBox(dynTris, s.x, s.y, s.z + 1.2, 2.2, 2.2, 2.4, s.rotZ || 0, col);
@@ -2786,7 +2835,7 @@
                 const wImage = (scene.weaponMounts || [])[p.weaponId];
                 const wPose = weaponPose(wm.anim, p.fireAgeSec, p.switchAgeSec ?? 99, timeSec, wImage ? wImage[7] | 0 : 0);
                 this._drawTexturedMesh(wm.batches, wPos, wRot, '', [1, 1, 1], wPose);
-                if (p.fireAgeSec < 0.08) {
+                if (p.fireAgeSec < 0.08 && !isBeamWeapon(wk)) {
                   const mf = (1 - p.fireAgeSec / 0.08) * 0.85;
                   const mz = nodeMatrix(wm.anim, wPose, 'dummy muzzle');
                   const tip = mz ? add([wx, wy, wz], mat3Apply(wRot, [mz[3], mz[7], mz[11]]))
@@ -2816,7 +2865,7 @@
               if (fm) {
                 const [fPos, fRot] = this._mountNode(mesh.anim, pose, p, rot, [0, 0, -0.35], add(mul(pFwd, -0.38), [0, 0, p.crouching ? 0.8 : 1.2]));
                 const [ifPos, ifRot] = this._imageXf(fm.anim, fPos, fRot);
-                this._drawTexturedMesh(fm.batches, ifPos, ifRot);
+                this._drawTexturedMesh(fm.batches, ifPos, ifRot, '', [1, 1, 1], staticPose(fm.anim, 'flag', timeSec));
               }
             }
           } else {
