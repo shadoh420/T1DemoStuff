@@ -292,7 +292,7 @@ function draw2D(targetCtx = ctx, w = null, h = null, item = demo, atSec = positi
       colorMode: el('mapColor')?.value || 'team',
       focusTarget: el('focusPlayer')?.value || '-1',
       teamFilter: el('mapTeam')?.value || 'all',
-      showLabels: el('showLabels')?.checked !== false,
+      showLabels: el('showNames')?.checked !== false && el('showLabels')?.checked !== false,
       dpr
     });
     return;
@@ -501,6 +501,17 @@ el('showHud').onchange = () => {
   renderCurrentView();
 };
 el('showLabels').onchange = () => { renderer3d.showLabels = el('showLabels').checked; renderCurrentView(); };
+if (el('showNames')) {
+  try {
+    const savedNames = localStorage.getItem('t1studio.showNames');
+    if (savedNames === '0') { el('showNames').checked = false; renderer3d.showNames = false; }
+  } catch {}
+  el('showNames').onchange = () => {
+    renderer3d.showNames = el('showNames').checked;
+    try { localStorage.setItem('t1studio.showNames', renderer3d.showNames ? '1' : '0'); } catch {}
+    renderCurrentView();
+  };
+}
 el('showTrails').onchange = () => { renderer3d.showTrails = el('showTrails').checked; renderCurrentView(); };
 el('showProjectiles').onchange = () => { renderer3d.showProjectiles = el('showProjectiles').checked; renderCurrentView(); };
 

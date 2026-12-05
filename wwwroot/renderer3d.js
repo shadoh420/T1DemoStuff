@@ -842,6 +842,7 @@
       this.focusTarget = '';
       this.fov = 90;
       this.showLabels = true;
+      this.showNames = true;
       this.showHud = true;
       this.editHud = false;
       this.hudLayout = {}; // id -> { dx, dy, hidden }
@@ -2117,8 +2118,8 @@
         hctx.fillRect(0, 0, cssW, cssH);
       }
 
-      // World Player IFF Chevrons (stock Tribes 1 H_Friend.bmp green / H_Foe.bmp red)
-      if (this.showLabels) {
+      // World Player IFF Chevrons (stock Tribes 1 H_Friend.bmp green / H_Foe.bmp red) and optional floating names
+      if (this.showLabels || this.showNames) {
         const viewerTeam = (cam.focus && cam.focus.team >= 0) ? cam.focus.team : -1;
         const imgFriend = spr('friend');
         const imgFoe = spr('foe');
@@ -2130,22 +2131,26 @@
           const scr = project([p.x, p.y, p.z + 2.35]);
           if (!scr || scr[0] < 0 || scr[0] > cssW || scr[1] < 0 || scr[1] > cssH || scr[2] > 650) continue;
           const isFriendly = viewerTeam >= 0 ? (p.team === viewerTeam) : (p.team === 0);
-          const chevron = isFriendly ? imgFriend : imgFoe;
           const cx = Math.round(scr[0]), cy = Math.round(scr[1]);
-          if (chevron) {
-            hctx.drawImage(chevron, cx - Math.floor(chevron.width / 2), cy - chevron.height - 2);
-          } else {
-            hctx.fillStyle = isFriendly ? '#28f030' : '#f03028';
-            hctx.beginPath();
-            hctx.moveTo(cx - 5, cy - 11); hctx.lineTo(cx + 5, cy - 11); hctx.lineTo(cx, cy - 3);
-            hctx.closePath(); hctx.fill();
+          if (this.showLabels) {
+            const chevron = isFriendly ? imgFriend : imgFoe;
+            if (chevron) {
+              hctx.drawImage(chevron, cx - Math.floor(chevron.width / 2), cy - chevron.height - 2);
+            } else {
+              hctx.fillStyle = isFriendly ? '#28f030' : '#f03028';
+              hctx.beginPath();
+              hctx.moveTo(cx - 5, cy - 11); hctx.lineTo(cx + 5, cy - 11); hctx.lineTo(cx, cy - 3);
+              hctx.closePath(); hctx.fill();
+            }
           }
-          const label = p.hasFlag ? '⚑ ' + p.name : p.name;
-          const ty = cy - 16;
-          hctx.fillStyle = 'rgba(0, 0, 0, 0.82)';
-          hctx.fillText(label, cx + 1, ty + 1);
-          hctx.fillStyle = p.hasFlag ? '#ffe45e' : (isFriendly ? '#38f444' : '#ff4838');
-          hctx.fillText(label, cx, ty);
+          if (this.showNames) {
+            const label = p.hasFlag ? '⚑ ' + p.name : p.name;
+            const ty = this.showLabels ? cy - 16 : cy - 6;
+            hctx.fillStyle = 'rgba(0, 0, 0, 0.82)';
+            hctx.fillText(label, cx + 1, ty + 1);
+            hctx.fillStyle = p.hasFlag ? '#ffe45e' : (isFriendly ? '#38f444' : '#ff4838');
+            hctx.fillText(label, cx, ty);
+          }
         }
       }
 
