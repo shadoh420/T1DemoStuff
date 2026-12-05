@@ -1611,24 +1611,35 @@ sealed class TribesGameFiles
             return false;
         }
 
-        // 1. Voice pack catalog (if a voice prefix was provided)
-        if (!string.IsNullOrEmpty(voicePack) && _audioMounts.TryGetValue(voicePack, out var vcat))
+        // 1. Voice pack catalog (if a voice prefix was provided; fall back to stock male1/female1 for missing custom voice packs)
+        if (!string.IsNullOrEmpty(voicePack))
         {
-            var voiceCandidates = new[]
+            string fallbackPack = voicePack.Contains("fem", StringComparison.OrdinalIgnoreCase) ||
+                                  voicePack.Contains("girl", StringComparison.OrdinalIgnoreCase) ||
+                                  voicePack.Contains("lady", StringComparison.OrdinalIgnoreCase)
+                ? "female1" : "male1";
+            var tryPacks = string.Equals(voicePack, fallbackPack, StringComparison.OrdinalIgnoreCase)
+                ? new[] { voicePack }
+                : new[] { voicePack, fallbackPack };
+            foreach (var vp in tryPacks)
             {
-                $"{voicePack}.{bare}",
-                $"{voicePack}.{stem}.wav",
-                $"{voicePack}.{stem}.ogg",
-                $"{voicePack}.w{stem}.wav",
-                $"{voicePack}.w{stem}.ogg",
-                bare,
-                stem + ".wav",
-                stem + ".ogg",
-            };
-            if (TryFromCatalog(vcat, voiceCandidates, out bytes, out mime))
-            {
-                _audioCache[clean] = (bytes, mime);
-                return true;
+                if (!_audioMounts.TryGetValue(vp, out var vcat)) continue;
+                var voiceCandidates = new[]
+                {
+                    $"{vp}.{bare}",
+                    $"{vp}.{stem}.wav",
+                    $"{vp}.{stem}.ogg",
+                    $"{vp}.w{stem}.wav",
+                    $"{vp}.w{stem}.ogg",
+                    bare,
+                    stem + ".wav",
+                    stem + ".ogg",
+                };
+                if (TryFromCatalog(vcat, voiceCandidates, out bytes, out mime))
+                {
+                    _audioCache[clean] = (bytes, mime);
+                    return true;
+                }
             }
         }
 

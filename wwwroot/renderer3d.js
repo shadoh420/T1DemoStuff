@@ -1091,6 +1091,7 @@
 
     _clearGpuAssets() {
       if (!this.gpu) return;
+      this._disableVertexAttribs();
       const gl = this.gpu.gl;
       const freeMesh = m => {
         if (!m?.batches) return;
@@ -1823,9 +1824,16 @@
         sub(pA, s), add(pA, s), add(pB, s), sub(pB, s), rgba);
     }
 
+    _disableVertexAttribs() {
+      const gl = this.gpu?.gl;
+      if (!gl) return;
+      for (let a = 0; a < 6; a++) gl.disableVertexAttribArray(a);
+    }
+
     _flushFx(cam, basis, sx, sy, fogStart, fogEnd, clip = [0.2, 6000]) {
       if (!this._fxAlpha.size && !this._fxAdditive.size) return;
       const { gl, fxProg, fxAttr, fxU, fxBuf } = this.gpu;
+      this._disableVertexAttribs();
       gl.useProgram(fxProg);
       gl.uniform2f(fxU.uClip, clip[0], clip[1]);
       gl.activeTexture(gl.TEXTURE0);
@@ -2629,6 +2637,7 @@
         // 1. Sky dome gradient
         gl.disable(gl.DEPTH_TEST);
         gl.depthMask(false);
+        this._disableVertexAttribs();
         gl.useProgram(skyProg);
         gl.uniform3fv(skyU.uForward, basis.forward);
         gl.uniform3fv(skyU.uRight, basis.right);
@@ -3038,6 +3047,7 @@
         // 3. Untextured effects / fallback ground grid (only when no real terrain loaded)
         const needFallbackGround = !this._terrainGpu;
         if (needFallbackGround || dynTris.length || dynLines.length) {
+          this._disableVertexAttribs();
           gl.useProgram(colProg);
           gl.uniform3fv(colU.uEye, cam.pos);
           gl.uniform3fv(colU.uRight, basis.right);

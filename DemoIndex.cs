@@ -201,11 +201,14 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
             {
                 var m = marks[j];
                 if (Math.Abs((long)m.Ms - death.Ms) > 600 || m.MsgType != 0 || m.Kind != "Message" || !m.Text.Contains(victim, StringComparison.Ordinal)) continue;
-                if (info.IsDeathText(m.Ms, StripWave(m.Text), null)) continue; // someone else's stock death message, not mod wording
+                string text = StripWave(m.Text);
+                if (info.IsDeathText(m.Ms, text, null)) continue; // someone else's stock death message, not mod wording
+                // Skip non-kill admin, duel, team, and objective notices that happen to mention two players near a death
+                if (Regex.IsMatch(text, @"\b(?:about to duel|challenged|accepted|declined|teamchanged|forced into observer|observer mode|was kicked|was banned|made admin|team captain|joined the|switched to|took the|dropped the|returned the|captured the|claimed|conveyed)\b", RegexOptions.IgnoreCase))
+                    continue;
                 string rest = m.Text.Replace(victim, "\u0001", StringComparison.Ordinal);
                 string killer = names.FirstOrDefault(n => rest.Contains(n, StringComparison.Ordinal));
                 if (killer == null) continue;
-                string text = StripWave(m.Text);
                 marks.Add(new(m.Ms, "Kill", text, -1, FindPlayerTeamByName(killer), IsPovName(killer)));
                 info.OnOtherKill(killer, victim);
                 if (death.Pov) marks[di] = death with { Text = text };

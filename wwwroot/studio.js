@@ -214,6 +214,8 @@ function mediaView() {
   const modeLabels = { recorded: '3D · Recorded', third: '3D · 3rd Person', first: '3D · 1st Person', free: '3D · Free Cam', overview: '3D · Overview', route2d: '2D Player route' };
   el('view').textContent = showVid ? 'Video capture' : (modeLabels[el('camMode').value] || '3D Replay');
   el('offset').disabled = !(demo?.url);
+  if (!show3d && renderer3d.editHud) setEditHudMode(false);
+  if (el('editHud')) el('editHud').disabled = !show3d;
   for (const node of document.querySelectorAll('.route2d-only')) node.hidden = !show2d;
   updateExportControls();
   renderCurrentView();
