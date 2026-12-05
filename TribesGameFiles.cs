@@ -813,25 +813,25 @@ sealed class TribesGameFiles
         }
 
         var geometry = plan.Geometry;
-        // Player/character DTS files store their standing stance in the "root" animation sequence
-        // rather than the raw bind pose. Sample "root" when present so players stand upright!
+        // Player/character DTS files store their standing stance in "root"; static structures (inventory stations,
+        // generators, sensors, turrets) hide destroyed-state debris meshes via frame 0 of "visibility".
         var seqs = plan.Shape.Shape.Sequences;
         var names = plan.Shape.Shape.Names;
+        int fallbackSeq = -1;
         for (int si = 0; si < seqs.Count; si++)
         {
             int ni = seqs[si].NameIndex;
-            if (ni >= 0 && ni < names.Count && names[ni].Equals("root", StringComparison.OrdinalIgnoreCase))
-            {
-                if (TribesShapeStaticMeshBuilder.TryBuildPositionSample(plan.Shape, si, 0f, out var posed, out _))
-                    geometry = posed;
-                break;
-            }
+            if (ni < 0 || ni >= names.Count) continue;
+            if (names[ni].Equals("root", StringComparison.OrdinalIgnoreCase)) { fallbackSeq = si; break; }
+            if (fallbackSeq < 0 && names[ni].Equals("visibility", StringComparison.OrdinalIgnoreCase)) fallbackSeq = si;
         }
+        if (fallbackSeq >= 0 && TribesShapeStaticMeshBuilder.TryBuildPositionSample(plan.Shape, fallbackSeq, 0f, out var posed, out _))
+            geometry = posed;
 
         var batches = new Dictionary<string, (List<float> Verts, List<uint> Indices, byte Flags)>(StringComparer.OrdinalIgnoreCase);
         foreach (var tri in geometry.Triangles)
         {
-            var (tex, flags, skip) = matInfo.TryGetValue(tri.MaterialIndex, out var mi) ? mi : ("", (byte)0, false);
+            var (tex, flags, skip) = matInfo.TryGetValue(tri.MaterialIndex, out var mi) ? mi : ("", (byte)0, true);
             if (skip) continue;
             string batchKey = $"{flags}|{tex}";
             if (!batches.TryGetValue(batchKey, out var batch))
@@ -938,11 +938,13 @@ sealed class TribesGameFiles
         var tris = (TribesShapeStaticTriangle[])sampler.Triangles.Clone();
         sampler.GetRigidBindCorners(out int[] cornerParts, out float[] positions, out float[] normals);
 
-        int rootSeq = -1;
+        int rootSeq = -1, visSeq = -1;
         for (int si = 0; si < shape.Sequences.Count; si++)
         {
             int ni = shape.Sequences[si].NameIndex;
-            if (ni >= 0 && ni < shape.Names.Count && shape.Names[ni].Equals("root", StringComparison.OrdinalIgnoreCase)) { rootSeq = si; break; }
+            if (ni < 0 || ni >= shape.Names.Count) continue;
+            if (shape.Names[ni].Equals("root", StringComparison.OrdinalIgnoreCase)) rootSeq = si;
+            else if (shape.Names[ni].Equals("visibility", StringComparison.OrdinalIgnoreCase)) visSeq = si;
         }
         // Mount/eye/muzzle nodes ride along with every pose so the browser can attach weapons and packs.
         var nodeKeys = new List<string>();
@@ -984,7 +986,9 @@ sealed class TribesGameFiles
         float[] SamplePose(int seq, float t)
         {
             // The looks thread only turns the upper body: stock players run it over the stance thread.
-            int baseSeq = seq == looksSeq ? rootSeq : seq == crouchLooksSeq ? crouchRootSeq : -1;
+            // For static structures with a "visibility" damage-state sequence (inventory stations, generators,
+            // sensors, turrets), layer visibility(0) so intact poses always hide destroyed debris sub-meshes.
+            int baseSeq = seq == looksSeq ? rootSeq : seq == crouchLooksSeq ? crouchRootSeq : (visSeq >= 0 && seq != visSeq ? visSeq : -1);
             var samples = seq < 0 ? Array.Empty<TribesShapeStaticSequenceSample>()
                 : baseSeq >= 0 ? new[] { new TribesShapeStaticSequenceSample(seq, Math.Clamp(t, 0f, 1f)), new TribesShapeStaticSequenceSample(baseSeq, baseSeq == crouchRootSeq ? 1f : 0f) } // first sample has node priority; "crouch root" ends crouched
                 : new[] { new TribesShapeStaticSequenceSample(seq, Math.Clamp(t, 0f, 1f)) };
@@ -1009,7 +1013,7 @@ sealed class TribesGameFiles
             Array.Copy(rootDelta, 0, m, (parts + nodeNames.Count) * 12, 12);
             return m;
         }
-        float[] rest = SamplePose(rootSeq, 0f) ?? SamplePose(-1, 0f);
+        float[] rest = SamplePose(rootSeq >= 0 ? rootSeq : visSeq, 0f) ?? SamplePose(-1, 0f);
         if (rest == null) return null;
 
         var batches = new Dictionary<string, (List<float> Verts, List<uint> Indices, byte Flags)>(StringComparer.OrdinalIgnoreCase);
@@ -1017,7 +1021,7 @@ sealed class TribesGameFiles
         for (int t = 0; t < tris.Length; t++)
         {
             var tri = tris[t];
-            var (tex, flags, skip) = matInfo.TryGetValue(tri.MaterialIndex, out var mi) ? mi : ("", (byte)0, false);
+            var (tex, flags, skip) = matInfo.TryGetValue(tri.MaterialIndex, out var mi) ? mi : ("", (byte)0, true);
             if (skip) continue;
             string batchKey = $"{flags}|{tex}";
             if (!batches.TryGetValue(batchKey, out var batch))

@@ -314,6 +314,21 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
             var requiredMaterialIndices = new SortedSet<int>();
             foreach (TribesShapeStaticTriangle triangle in geometry.Triangles)
                 requiredMaterialIndices.Add(triangle.MaterialIndex);
+            // Also bind materials referenced by hidden-at-rest detail objects (e.g. weapon muzzle flashes,
+            // damage/visibility debris sub-meshes) so animated shapes never lose their textures.
+            if (shape.Shape.Materials != null)
+            {
+                int matCount = shape.Shape.Materials.MaterialCount;
+                foreach (int objIdx in shape.Detail.ObjectIndices)
+                {
+                    if (objIdx < 0 || objIdx >= shape.Shape.Objects.Count) continue;
+                    int meshIdx = shape.Shape.Objects[objIdx].MeshIndex;
+                    if (meshIdx < 0 || meshIdx >= shape.Shape.Meshes.Count) continue;
+                    foreach (TribesShapeFace face in shape.Shape.Meshes[meshIdx].Faces)
+                        if (face.MaterialIndex >= 0 && face.MaterialIndex < matCount)
+                            requiredMaterialIndices.Add(face.MaterialIndex);
+                }
+            }
             if (shape.Shape.Materials == null)
             {
                 if (geometry.Triangles.Count != 0)
