@@ -91,7 +91,7 @@ sealed class DemoInfo
 // grab, pickup, drop, cap, assist, return (Detail "standoff"), flagreset, objective, round, duel (Player won, Other
 // lost, Detail the mod's bracketed time and stats if any), score (Other is the
 // score; Detail "server" when the server sent it, else counted from captures). Flag events name the flag's team,
-// or for Find and Retrieve the flag in Detail. carry: a span of the 3D flag-carrier bit, at its start, Detail the ms
+// or for Find and Retrieve the flag in Detail; a Hunters cap has Other the score and Detail the number of flags. carry: a span of the 3D flag-carrier bit, at its start, Detail the ms
 // held; in a match with no take messages these spans are the grabs and pickups, which then have Detail "3d".
 record FactEvent(uint Ms, int? Match, string Type, string Player = null, string Other = null, int? Team = null, string Detail = null, int? Client = null);
 // A server message (types 0 and 1) as received, sender slot and ~w sound suffix included: lets stats be rebuilt
@@ -504,6 +504,18 @@ sealed class DemoInfoBuilder
         (int State, string Carrier, uint Since, List<string> Run) F(int team) => _flags.TryGetValue(team, out var f) ? f : (0, null, 0, new List<string>());
         void EndCarry(int team) { var f = F(team); if (f.State == 1 && f.Carrier != null) Stat(f.Carrier).FlagMs += ms - f.Since; }
         if (ObjectiveFlagMessage(ms, text)) return;
+        // Hunters (FlagHunter.cs and its copies): flags returned to the Nexus. "You returned", "Teammate/Enemy X has
+        // returned" in team mode, "X has returned" in free-for-all. Each return is a cap.
+        if ((m = Regex.Match(text, @"^(?:You|(.+?) has) returned (\d+) flags? for a score of (\d+)!")).Success)
+        {
+            string who = m.Groups[1].Success ? m.Groups[1].Value : PovName;
+            if (who != null && !_names.Contains(who) && Regex.Match(who, "^(?:Teammate|Enemy) (.+)$") is { Success: true } p) who = p.Groups[1].Value;
+            if (who == null || !_names.Contains(who)) return;
+            Stat(who).Caps++;
+            Fact(ms, "cap", who, m.Groups[3].Value, detail: m.Groups[2].Value);
+            TallyObjective(TeamOf(who));
+            return;
+        }
         if ((m = Regex.Match(text, @"^(.+?) took the (.+) flag!")).Success)
         {
             int team = TeamByName(m.Groups[2].Value); if (team < 0) return;

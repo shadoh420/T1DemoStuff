@@ -659,6 +659,33 @@ class IndexTest(unittest.TestCase):
         self.assertEqual((sheet["OpTioN!"]["DuelWins"], sheet["OpTioN!"]["DuelLosses"]), (1, 2))
         self.assertIn("<td>Duels W/L</td>", run_index(recording)["Info"]["StatsHtml"])
 
+    def test_hunters_flag_returns(self):
+        # FlagHunter.cs: each return to the Nexus is a cap; the recorder (Ada) reads "You", others "Teammate/Enemy X"
+        w = BitWriter()
+        w.u(0, 2); w.flag(True)
+        for slot, name in enumerate(["Ada", "Enemy Bea", "Cy"]):
+            w.flag(True); w.flag(False); w.u(1099 - 1024, 7); w.u(2048 + slot, 32); w.flag(False)
+            w.string(name); w.string("base"); w.string("female1"); w.u(0, 1); w.u(0, 32); w.flag(True); w.u(0, 3)
+        w.flag(False); w.flag(False); w.flag(False)
+        packets = [w.to_bytes()]
+        for kind, text in [(1, "You returned 6 flags for a score of 21!~wflagreturn.wav"), (0, "Enemy Bea has returned 1 flag for a score of 1!"),
+                           (0, "Teammate Cy has returned 2 flags for a score of 3!"), (0, "Teammate Dee has returned 2 flags for a score of 3!")]:
+            s = BitWriter()
+            s.u(0, 2); s.flag(True)
+            s.flag(True); s.flag(False); s.u(1107 - 1024, 7); s.u(0, 12); s.u(kind, 5); s.string(text)
+            s.flag(False); s.flag(False); s.flag(False)
+            packets.append(s.to_bytes())
+        recording = bytearray(struct.pack("<II", 2048, 2049))
+        for index, packet in enumerate(packets, 1):
+            recording.extend(struct.pack("<IBH", 100 * index, 255, len(packet)) + packet)
+        recording.extend(struct.pack("<I", 0xffffffff))
+        facts = run_index(recording, "--facts")
+        # "Enemy Bea" is a player's whole name, so its prefix stays; Dee was never in the roster
+        self.assertEqual([(e["Player"], e["Other"], e["Detail"]) for e in facts["Events"] if e["Type"] == "cap"],
+                         [("Ada", "21", "6"), ("Enemy Bea", "1", "1"), ("Cy", "3", "2")])
+        sheet = {p["Name"]: p["Caps"] for p in facts["Matches"][0]["Players"]}
+        self.assertEqual((sheet["Ada"], sheet["Enemy Bea"], sheet["Cy"]), (1, 1, 1))
+
     def test_carry_bit_without_take_messages(self):
         # Team Rabbit announces no takes: the Player ghost's flag image (100 ms to 2500 ms) is the grab and flag time
         recording = bytearray(struct.pack("<II", 2048, 2049))
