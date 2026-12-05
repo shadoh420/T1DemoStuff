@@ -10,7 +10,8 @@
   <script defer src="heatmap2d.js?v=3"></script>
   <script defer src="renderer3d.js?v=10"></script>
   <script defer src="audio.js?v=4"></script>
-  <script defer src="studio.js?v=9"></script>
+  <script defer src="webexport.js?v=2"></script>
+  <script defer src="studio.js?v=10"></script>
 </head>
 <body>
   <header>
@@ -172,26 +173,26 @@
           <option value="3d">3D View</option>
           <option value="video" disabled>Attached Video</option>
         </select>
-        <select id="exportRes" class="desktop-only" aria-label="Export resolution">
+        <select id="exportRes" aria-label="Export resolution">
           <option value="1280x720" selected>720p</option>
           <option value="1920x1080">1080p</option>
           <option value="854x480">480p</option>
         </select>
-        <select id="exportFps" class="desktop-only" aria-label="Export frame rate">
+        <select id="exportFps" aria-label="Export frame rate">
           <option value="30" selected>30 fps</option>
           <option value="60">60 fps</option>
         </select>
-        <select id="format" class="desktop-only" aria-label="Clip format">
+        <select id="format" aria-label="Clip format">
           <option>MP4</option>
           <option>MKV</option>
         </select>
-        <button id="export" class="desktop-only" disabled>Export</button>
-        <button id="cancelExport" class="desktop-only" hidden>Cancel</button>
+        <button id="export" disabled>Export</button>
+        <button id="cancelExport" hidden>Cancel</button>
       </div>
 
       <div class="strip">
         <button id="keep" disabled>Keep clip</button>
-        <button id="exportReel" class="desktop-only" disabled>Export cut list</button>
+        <button id="exportReel" disabled>Export cut list</button>
         <button id="saveList" disabled>Save cut list</button>
         <button id="openList">Open cut list</button>
         <input id="cutFile" type="file" accept=".json" hidden>

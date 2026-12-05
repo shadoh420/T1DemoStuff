@@ -188,12 +188,12 @@ function updateExportControls() {
   const srcSel = el('exportSource');
   srcSel.options[1].disabled = !hasVideo;
   if (!hasVideo && srcSel.value === 'video') srcSel.value = '3d';
-  const is3dExport = srcSel.value === '3d';
+  const is3dExport = StudioBackend.isWeb || srcSel.value === '3d';
   el('exportRes').hidden = !is3dExport;
   el('exportFps').hidden = !is3dExport;
   el('export').disabled = !hasDemo || exporting;
   el('exportReel').disabled = !cuts.length || exporting;
-  el('cancelExport').hidden = !exporting || !activeRenderId;
+  el('cancelExport').hidden = !exporting || (!StudioBackend.isWeb && !activeRenderId);
 }
 
 function mediaView() {
@@ -798,13 +798,58 @@ el('capture').onclick = async () => {
   } catch (e) { stream?.getTracks().forEach(t => t.stop()); recorder = null; el('capture').textContent = 'Record window'; say(e.message, true); }
 };
 
-// Direct 3D (or 2D route) offline frame-accurate MP4/MKV export via FFmpeg image2pipe
+// Direct 3D (or 2D route) offline frame-accurate MP4/MKV export (WebCodecs in browser, FFmpeg on desktop)
 async function renderSegmentsToVideo(segments, format, filename) {
   const fps = Number(el('exportFps').value) || 30;
   const [w, h] = (el('exportRes').value || '1280x720').split('x').map(Number);
   const use2d = isRoute2D();
   pause();
   exporting = true; exportAborted = false;
+  updateExportControls();
+
+  if (StudioBackend.isWeb) {
+    try {
+      if (!window.WebVideoExporter) throw Error('Web video exporter failed to load.');
+      say(`Preparing ${format.toUpperCase()} export (${w}×${h} @ ${fps} fps)…`);
+      const res = await window.WebVideoExporter.exportSegments({
+        segments,
+        width: w,
+        height: h,
+        fps,
+        format,
+        renderFrame: (canvas, ctx, item, t) => {
+          if (use2d) {
+            draw2D(ctx, w, h, item, t);
+          } else {
+            renderer3d.render(item, t, { w, h });
+            renderer3d.compositeTo(canvas);
+          }
+        },
+        audioEngine: audio,
+        camFor: (item, sec) => {
+          if (use2d) return null;
+          renderer3d.render(item, sec, { w: 320, h: 180 });
+          return renderer3d.lastCam;
+        },
+        isAborted: () => exportAborted,
+        onStatus: msg => say(msg)
+      });
+      const finalName = res.actualExt && res.actualExt !== format
+        ? filename.replace(/\.[^.]+$/, '') + '.' + res.actualExt
+        : filename;
+      download(res.blob, finalName);
+      const mb = (res.blob.size / (1024 * 1024)).toFixed(2);
+      say(`Exported ${finalName} (${res.frames} frames at ${fps} fps, ${mb} MB${res.hasAudio ? ', with 3D audio' : ''}).`);
+    } catch (e) {
+      say(e.message, true);
+    } finally {
+      exporting = false; exportAborted = false;
+      updateExportControls();
+      renderCurrentView();
+    }
+    return;
+  }
+
   const offscreen = document.createElement('canvas');
   offscreen.width = w; offscreen.height = h;
   const offCtx = offscreen.getContext('2d');
@@ -882,7 +927,7 @@ el('export').onclick = async () => {
   if (!Number.isFinite(a + b) || a < 0 || b <= a || b > item.duration / 1000 + .001)
     return say('Select a valid time range inside the demo.', true);
 
-  if (el('exportSource').value === '3d') {
+  if (StudioBackend.isWeb || el('exportSource').value === '3d') {
     const outName = item.file.name.replace(/\.rec$/i, '') + '-' + el('camMode').value + '-' + a.toFixed(2) + '-' + b.toFixed(2) + '.' + format;
     await renderSegmentsToVideo([{ item, start: a, end: b }], format, outName);
     return;
@@ -995,10 +1040,8 @@ async function openLaunchFiles() {
   await StudioBackend.init();
   if (StudioBackend.isWeb) {
     document.body.classList.add('web-mode');
-    const heading = el('exportHeading');
-    if (heading) heading.textContent = 'Cut list';
     await refreshAssetStatus();
-    say('Drop a Tribes .rec file (1.11, 1.40, or 1.41) to inspect and play in 3D — everything runs locally in your browser.');
+    say('Drop a Tribes .rec file (1.11, 1.40, or 1.41) to inspect, play in 3D, and export MP4/MKV clips — everything runs locally in your browser.');
     return;
   }
   await refreshAssetStatus();
