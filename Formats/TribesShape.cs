@@ -426,8 +426,8 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
                 if (className != "TS::Shape")
                     return Fail(snapshot, 10, "shape.className", "TS::Shape",
                         className, out diagnostic);
-                if (version != 7 && version != 8)
-                    return Fail(snapshot, offset - 4, "shape.version", "7 or 8",
+                if (version < 6 || version > 8)
+                    return Fail(snapshot, offset - 4, "shape.version", "6, 7 or 8",
                         Number(version), out diagnostic,
                         TribesDiagnosticCode.UnsupportedVersion);
 
@@ -478,14 +478,14 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
                     offset = checked(offset + 24);
                 }
 
-                int nodeBytes = version == 7 ? 20 : 10;
+                int nodeBytes = version <= 7 ? 20 : 10;
                 var nodes = new TribesShapeNode[counts[0]];
                 reader.Slice(offset, reader.CheckedByteCount(
                     counts[0], nodeBytes, "shape.nodes"), "shape.nodes");
                 for (int index = 0; index < nodes.Length; index++)
                 {
                     int record = checked(offset + index * nodeBytes);
-                    nodes[index] = version == 7
+                    nodes[index] = version <= 7
                         ? new TribesShapeNode(
                             reader.ReadInt32LittleEndian(record, "node.name"),
                             reader.ReadInt32LittleEndian(record + 4, "node.parent"),
@@ -511,7 +511,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
                     TribesShapeAnimationDecoder.ReadKeyframes(
                         snapshot, reader, ref offset, counts[3], version);
 
-                int transformBytes = version == 7 ? 32 : 20;
+                int transformBytes = version == 6 ? 40 : version == 7 ? 32 : 20;
                 var transforms = new TribesShapeTransform[counts[4]];
                 reader.Slice(offset, reader.CheckedByteCount(
                     counts[4], transformBytes, "shape.transforms"),
@@ -519,17 +519,19 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
                 for (int index = 0; index < transforms.Length; index++)
                 {
                     int record = checked(offset + index * transformBytes);
-                    TribesQuaternion16 rotation = ReadQuaternion16(
-                        reader, record, "transform.rotation");
+                    TribesQuaternion16 rotation = version == 6
+                        ? ReadQuaternionFloatAs16(snapshot, reader, record, "transform.rotation")
+                        : ReadQuaternion16(reader, record, "transform.rotation");
+                    int tOff = version == 6 ? record + 16 : record + 8;
                     TribesFloat3 translation = ReadFloat3(
-                        snapshot, reader, record + 8,
+                        snapshot, reader, tOff,
                         "transform.translation");
-                    TribesFloat3 scale = version == 7
-                        ? ReadFloat3(snapshot, reader, record + 20,
+                    TribesFloat3 scale = version <= 7
+                        ? ReadFloat3(snapshot, reader, tOff + 12,
                             "transform.scale")
                         : default(TribesFloat3);
                     transforms[index] = new TribesShapeTransform(
-                        rotation, translation, version == 7, scale);
+                        rotation, translation, version <= 7, scale);
                 }
                 offset = checked(offset + counts[4] * transformBytes);
 
@@ -541,14 +543,14 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
                         snapshot, reader, checked(offset + index * 24), 24);
                 offset = checked(offset + counts[5] * 24);
 
-                int objectBytes = version == 7 ? 72 : 28;
+                int objectBytes = version <= 7 ? 72 : 28;
                 var objects = new TribesShapeObject[counts[6]];
                 reader.Slice(offset, reader.CheckedByteCount(
                     counts[6], objectBytes, "shape.objects"), "shape.objects");
                 for (int index = 0; index < objects.Length; index++)
                 {
                     int record = checked(offset + index * objectBytes);
-                    objects[index] = version == 7
+                    objects[index] = version <= 7
                         ? new TribesShapeObject(
                             reader.ReadInt16LittleEndian(record, "object.name"),
                             reader.ReadInt16LittleEndian(record + 2, "object.flags"),
@@ -921,6 +923,17 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
                 reader.ReadInt16LittleEndian(checked(offset + 2), field + ".y"),
                 reader.ReadInt16LittleEndian(checked(offset + 4), field + ".z"),
                 reader.ReadInt16LittleEndian(checked(offset + 6), field + ".w"));
+
+        private static TribesQuaternion16 ReadQuaternionFloatAs16(
+            TribesInputSnapshot snapshot, TribesBoundedReader reader, int offset, string field)
+        {
+            static short Pack(float v) => (short)Math.Clamp((int)MathF.Round(v * 32767f), short.MinValue, short.MaxValue);
+            return new TribesQuaternion16(
+                Pack(ReadFinite(snapshot, reader, offset, field + ".x")),
+                Pack(ReadFinite(snapshot, reader, checked(offset + 4), field + ".y")),
+                Pack(ReadFinite(snapshot, reader, checked(offset + 8), field + ".z")),
+                Pack(ReadFinite(snapshot, reader, checked(offset + 12), field + ".w")));
+        }
 
         private static TribesFloat3 ReadFloat3(
             TribesInputSnapshot snapshot,

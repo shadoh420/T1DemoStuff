@@ -903,7 +903,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
                     "decoded material list for active IFL tracks",
                     "missing", out diagnostic);
 
-            uint materialIndexMask = shape.Version == 7
+            uint materialIndexMask = shape.Version <= 7
                 ? V7MaterialIndexMask
                 : V8MaterialIndexMask;
             for (int ordinal = 0;
@@ -1021,7 +1021,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
             int count,
             int version)
         {
-            int recordBytes = version == 7 ? 12 : 6;
+            int recordBytes = version <= 7 ? 12 : 6;
             reader.Slice(offset, reader.CheckedByteCount(
                 count, recordBytes, "shape.subSequences"),
                 "shape.subSequences");
@@ -1029,7 +1029,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
             for (int index = 0; index < result.Length; index++)
             {
                 int record = checked(offset + index * recordBytes);
-                result[index] = version == 7
+                result[index] = version <= 7
                     ? new TribesShapeSubSequence(
                         reader.ReadInt32LittleEndian(record,
                             "subSequence.sequence"),
@@ -1056,24 +1056,24 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
             int count,
             int version)
         {
-            int recordBytes = version == 7 ? 12 : 8;
+            int recordBytes = version <= 7 ? 12 : 8;
             reader.Slice(offset, reader.CheckedByteCount(
                 count, recordBytes, "shape.keyframes"), "shape.keyframes");
             var result = new TribesShapeKeyframe[count];
             for (int index = 0; index < result.Length; index++)
             {
                 int record = checked(offset + index * recordBytes);
-                uint transformIndex = version == 7
+                uint transformIndex = version <= 7
                     ? reader.ReadUInt32LittleEndian(
                         checked(record + 4), "keyframe.transform")
                     : reader.ReadUInt16LittleEndian(
                         checked(record + 4), "keyframe.transform");
-                uint materialIndex = version == 7
+                uint materialIndex = version <= 7
                     ? reader.ReadUInt32LittleEndian(
                         checked(record + 8), "keyframe.material")
                     : reader.ReadUInt16LittleEndian(
                         checked(record + 6), "keyframe.material");
-                if (version == 7 && transformIndex >= ushort.MaxValue)
+                if (version <= 7 && transformIndex >= ushort.MaxValue)
                     throw new TribesFormatException(new TribesDiagnostic(
                         TribesDiagnosticCode.CountOutOfRange,
                         snapshot.LogicalPath, checked(record + 4),
@@ -1083,7 +1083,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
                             CultureInfo.InvariantCulture)));
                 uint decodedMaterialIndex =
                     materialIndex & V7MaterialIndexMask;
-                if (version == 7 &&
+                if (version <= 7 &&
                     decodedMaterialIndex >= V8MaterialIndexLimit)
                     throw new TribesFormatException(new TribesDiagnostic(
                         TribesDiagnosticCode.CountOutOfRange,
@@ -1107,20 +1107,22 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
             int count,
             int version)
         {
-            int recordBytes = version == 7 ? 52 : 40;
+            int recordBytes = version == 6 ? 60 : version == 7 ? 52 : 40;
             reader.Slice(offset, reader.CheckedByteCount(
                 count, recordBytes, "shape.transitions"), "shape.transitions");
             var result = new TribesShapeTransition[count];
             for (int index = 0; index < result.Length; index++)
             {
                 int record = checked(offset + index * recordBytes);
-                TribesQuaternion16 rotation = ReadQuaternion16(
-                    reader, checked(record + 20), "transition.rotation");
+                TribesQuaternion16 rotation = version == 6
+                    ? ReadQuaternionFloatAs16(snapshot, reader, checked(record + 20), "transition.rotation")
+                    : ReadQuaternion16(reader, checked(record + 20), "transition.rotation");
+                int tOff = version == 6 ? checked(record + 36) : checked(record + 28);
                 TribesFloat3 translation = ReadFloat3(
-                    snapshot, reader, checked(record + 28),
+                    snapshot, reader, tOff,
                     "transition.translation");
-                TribesFloat3 scale = version == 7
-                    ? ReadFloat3(snapshot, reader, checked(record + 40),
+                TribesFloat3 scale = version <= 7
+                    ? ReadFloat3(snapshot, reader, checked(tOff + 12),
                         "transition.scale")
                     : default(TribesFloat3);
                 result[index] = new TribesShapeTransition(
@@ -1134,7 +1136,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
                         "transition.endPosition"),
                     ReadFinite(snapshot, reader, checked(record + 16),
                         "transition.duration"),
-                    rotation, translation, version == 7, scale);
+                    rotation, translation, version <= 7, scale);
             }
             offset = checked(offset + count * recordBytes);
             return result;
@@ -1171,6 +1173,17 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
                 reader.ReadInt16LittleEndian(checked(offset + 2), field + ".y"),
                 reader.ReadInt16LittleEndian(checked(offset + 4), field + ".z"),
                 reader.ReadInt16LittleEndian(checked(offset + 6), field + ".w"));
+
+        private static TribesQuaternion16 ReadQuaternionFloatAs16(
+            TribesInputSnapshot snapshot, TribesBoundedReader reader, int offset, string field)
+        {
+            static short Pack(float v) => (short)Math.Clamp((int)MathF.Round(v * 32767f), short.MinValue, short.MaxValue);
+            return new TribesQuaternion16(
+                Pack(ReadFinite(snapshot, reader, offset, field + ".x")),
+                Pack(ReadFinite(snapshot, reader, checked(offset + 4), field + ".y")),
+                Pack(ReadFinite(snapshot, reader, checked(offset + 8), field + ".z")),
+                Pack(ReadFinite(snapshot, reader, checked(offset + 12), field + ".w")));
+        }
 
         private static TribesFloat3 ReadFloat3(
             TribesInputSnapshot snapshot,

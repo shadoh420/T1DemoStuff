@@ -706,7 +706,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
             {
                 BuildWorlds(_poseNodes, lowerBack, _worlds[alwaysRoot].Z);
                 CopyCollisionPose(nodes, objects);
-                uint visibleFlag = _plan.Shape.Version == 7 ? V7VisibleFlag : V8VisibleFlag;
+                uint visibleFlag = _plan.Shape.Version <= 7 ? V7VisibleFlag : V8VisibleFlag;
                 for (int i = _collisionInputCount - 1; i >= 0; i--)
                 {
                     var sample = _collisionInputs[i];
@@ -1805,15 +1805,15 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
                 result[index].FrameIndex = -1;
                 result[index].TextureFrameIndex = -1;
             }
-            uint visibleFlag = shape.Version == 7
+            uint visibleFlag = shape.Version <= 7
                 ? V7VisibleFlag : V8VisibleFlag;
-            uint mattersFlag = shape.Version == 7
+            uint mattersFlag = shape.Version <= 7
                 ? V7VisibilityMattersFlag : V8VisibilityMattersFlag;
-            uint frameMattersFlag = shape.Version == 7
+            uint frameMattersFlag = shape.Version <= 7
                 ? V7FrameMattersFlag : V8FrameMattersFlag;
-            uint materialMattersFlag = shape.Version == 7
+            uint materialMattersFlag = shape.Version <= 7
                 ? V7MaterialMattersFlag : V8MaterialMattersFlag;
-            uint materialIndexMask = shape.Version == 7
+            uint materialIndexMask = shape.Version <= 7
                 ? V7MaterialIndexMask : V8MaterialIndexMask;
             TribesShapeTrackPlan[] tracks = sequence.TrackArray;
             for (int trackIndex = 0; trackIndex < tracks.Length; trackIndex++)
@@ -2046,19 +2046,19 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
                 result[index].FrameIndex = -1;
                 result[index].TextureFrameIndex = -1;
             }
-            uint visibleFlag = shape.Version == 7
+            uint visibleFlag = shape.Version <= 7
                 ? V7VisibleFlag
                 : V8VisibleFlag;
-            uint mattersFlag = shape.Version == 7
+            uint mattersFlag = shape.Version <= 7
                 ? V7VisibilityMattersFlag
                 : V8VisibilityMattersFlag;
-            uint frameMattersFlag = shape.Version == 7
+            uint frameMattersFlag = shape.Version <= 7
                 ? V7FrameMattersFlag
                 : V8FrameMattersFlag;
-            uint materialMattersFlag = shape.Version == 7
+            uint materialMattersFlag = shape.Version <= 7
                 ? V7MaterialMattersFlag
                 : V8MaterialMattersFlag;
-            uint materialIndexMask = shape.Version == 7
+            uint materialIndexMask = shape.Version <= 7
                 ? V7MaterialIndexMask
                 : V8MaterialIndexMask;
             foreach (TribesShapeTrackPlan track in sequence.Tracks)

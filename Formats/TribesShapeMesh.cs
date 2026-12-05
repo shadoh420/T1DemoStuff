@@ -126,8 +126,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Formats
                 {
                     counts[index] = reader.ReadInt32LittleEndian(
                         checked(offset + index * 4), "shape.mesh.counts");
-                    if (version == 3 && index == 5 && counts[2] == 0 &&
-                        counts[index] == UnusedTextureFrameCountV3)
+                    if (version >= 2 && index == 5 && counts[2] == 0)
                         counts[index] = 0;
                     if (counts[index] < 0 ||
                         counts[index] > snapshot.Limits.MaximumCollectionCount)
