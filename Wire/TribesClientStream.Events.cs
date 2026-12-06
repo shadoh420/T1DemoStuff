@@ -69,6 +69,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                 r.Int(1);
                 r.UInt(32);
                 if (r.Flag()) p.Team = r.Int(TeamIdSize);
+                p.Connection = Players.TryGetValue((int)id, out var was) ? was.Connection : ++connections;
                 Players[(int)id] = p;
                 RosterVersion++;
             });

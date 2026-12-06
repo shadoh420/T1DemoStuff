@@ -79,6 +79,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
         public int LastPack = -2;
         public int LastVersion = -1;
         public bool HasSample;
+        public bool Carrying;
     }
 
     sealed class PlayerAudioTrack
@@ -192,9 +193,9 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
             {
                 lastTeamScores[teamId] = score;
                 teamScores.Add(new[] { (double)time, teamId, score });
-                info.OnTeamScore(teamId, score, fromServer);
+                info.OnTeamScore(time, teamId, score, fromServer);
             }
-            else if (fromServer && score != 0) info.OnTeamScore(teamId, score, true);
+            else if (fromServer && score != 0) info.OnTeamScore(time, teamId, score, true);
         }
         int FindTeamByName(string name)
         {
@@ -217,7 +218,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
             var win = Regex.Match(plain, @"^(.+?) (?:has won|wins) the (?:game|round|match)\b");
             if (!win.Success || (long)time - lastRoundMs < 3000) return;
             lastRoundMs = time;
-            int wt = info.OnRoundWin(win.Groups[1].Value);
+            int wt = info.OnRoundWin(time, win.Groups[1].Value);
             marks.Add(new(time, "Round", plain, -1, wt, wt >= 0 && wt == PovTeam()));
         }
         // A death no stock death message explains: a mod's own wording. Pair it with the message near it
@@ -249,7 +250,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                 string killer = names.FirstOrDefault(n => rest.Contains(n, StringComparison.Ordinal));
                 if (killer == null) continue;
                 marks.Add(new(m.Ms, "Kill", text, -1, FindPlayerTeamByName(killer), IsPovName(killer)));
-                info.OnOtherKill(killer, victim);
+                info.OnOtherKill(m.Ms, killer, victim);
                 if (death.Pov) marks[di] = death with { Text = text };
                 return;
             }
@@ -596,6 +597,11 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
             int weapon = WeaponShapeId(g);
             int pack = PackShapeId(g);
             if (g.Player.Images[2].Type >= 0) flags |= 64; // bit 6 = carrying flag
+            if (tr.Carrying != ((flags & 64) != 0))
+            {
+                tr.Carrying = !tr.Carrying;
+                if (!tr.Actor.Name.StartsWith("Player ")) info.OnCarry(time, tr.Actor.Name, tr.Carrying);
+            }
             bool changed = !tr.HasSample || flags != tr.LastFlags || weapon != tr.LastWeapon || pack != tr.LastPack ||
                 Math.Abs(x - tr.LastX) + Math.Abs(y - tr.LastY) + Math.Abs(z - tr.LastZ) > 0.05f ||
                 Math.Abs(yaw - tr.LastYaw) > 0.015f || Math.Abs(pitch - tr.LastPitch) > 0.015f;
@@ -634,6 +640,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
             // Detect stock Tribes 1 CTF flag captures from game messages (stock 1.11 doesn't push DeltaScore until Tab is pressed)
             if (msgType <= 1)
             {
+                info.OnRawMessage(time, int.TryParse(srcParts[0], out int fromSlot) ? fromSlot : -1, msgType, text);
                 // Stock death messages: the one kill source for marks, the bar and the stat sheet.
                 var death = info.OnMessage(time, rawText, msgType);
                 if (death is { Kind: "Kill" or "TeamKill" })
@@ -653,7 +660,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                 {
                     string who = tower.Groups[1].Value;
                     int tt = who == "You" ? PovTeam() : FindPlayerTeamByName(who);
-                    info.OnObjective(tt);
+                    info.OnObjective(time, tt, who, rawText);
                     marks.Add(new(time, "Capture", rawText, msgType, tt, IsPovName(who)));
                     return;
                 }
@@ -664,7 +671,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                 {
                     string who = objective.Groups[1].Value;
                     int ot = who == "You" ? PovTeam() : FindPlayerTeamByName(who);
-                    if (rawText.EndsWith("destroyed an objective!", StringComparison.Ordinal)) info.OnObjective(ot);
+                    if (rawText.EndsWith("destroyed an objective!", StringComparison.Ordinal)) info.OnObjective(time, ot, who, rawText);
                     marks.Add(new(time, "Capture", rawText, msgType, ot, IsPovName(who)));
                     return;
                 }
@@ -731,7 +738,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
             {
                 case "minfo": case "missionname": marks.Add(new(time, "Mission", call[1])); break;
                 case "bp": case "cp":
-                    marks.Add(new(time, "Notice", call[1])); info.OnNotice(time, call[1]);
+                    marks.Add(new(time, "Notice", call[1])); info.OnNotice(time, call[0].ToLowerInvariant(), call[1]);
                     RoundWin(Regex.Replace(call[1], "<[^>]*>", "").Trim());
                     break;
                 case "midairdisc" when call.Length >= 3: marks.Add(new(time, "Midair", $"Disc: {from} → {to}", -1, -1, IsPovName(from) || IsPovName(to))); break;

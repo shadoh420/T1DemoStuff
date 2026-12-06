@@ -4,6 +4,7 @@
 using System.Globalization;
 using System.Net;
 using System.Text;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using ArenaPrototype.MapCompatibility.Tribes.Wire;
 
@@ -27,6 +28,8 @@ sealed class DemoPlayerStats
     public int StandoffReturns { get; set; }
     public int Assists { get; set; }
     public int Caps { get; set; }
+    public int DuelWins { get; set; }
+    public int DuelLosses { get; set; }
     public int Rating { get; set; }
     // The 1.11 scoreboard (base Client::onKilled, dm.cs): every death and each team kill made count as deaths;
     // efficiency is floor(100 K / (K + D)) once K + D > 4; score is kills less suicides and team kills.
@@ -76,7 +79,27 @@ sealed class DemoInfo
     public List<DemoPlayerSeen> Players { get; set; } = new();
     public List<DemoMatch> Matches { get; set; } = new();
     public string StatsHtml { get; set; }
+    // For --facts only (not in the index the page loads).
+    [JsonIgnore] public List<FactEvent> Events { get; set; } = new();
+    [JsonIgnore] public List<FactMessage> Messages { get; set; } = new();
+    [JsonIgnore] public List<FactPrint> Prints { get; set; } = new();
 }
+
+// One counted fact, in time order: what the stat sheet tallied and when. Match is the index into Matches of the
+// sheet it counted toward; null for warm-up before "Match started." and for missions with no sheet.
+// Types: join, leave, rename (Other is the old name), team, kill, teamkill, suicide, death (no killer), carrierkill,
+// grab, pickup, drop, cap, assist, return (Detail "standoff"), flagreset, objective, round, duel (Player won, Other
+// lost, Detail the mod's bracketed time and stats if any), score (Other is the
+// score; Detail "server" when the server sent it, else counted from captures). Flag events name the flag's team,
+// or for Find and Retrieve the flag in Detail; a Hunters cap has Other the score and Detail the number of flags. carry: a span of the 3D flag-carrier bit, at its start, Detail the ms
+// held; in a match with no take messages these spans are the grabs and pickups, which then have Detail "3d".
+record FactEvent(uint Ms, int? Match, string Type, string Player = null, string Other = null, int? Team = null, string Detail = null, int? Client = null);
+// A server message (types 0 and 1) as received, sender slot and ~w sound suffix included: lets stats be rebuilt
+// when the wording rules improve, without the recording.
+record FactMessage(uint Ms, int From, int Type, string Text);
+// A centre ("cp") or bottom ("bp") print as received, formatting tags included: some mods announce only there
+// (Team Rabbit's grabs, Arena's rounds).
+record FactPrint(uint Ms, string Kind, string Text);
 
 // A death message: Kind is Kill, TeamKill, Suicide or Death (no killer).
 record DeathMessage(string Kind, string Category, string Killer, string Victim);
@@ -104,7 +127,10 @@ sealed class DemoInfoBuilder
         ("Env", "%2 dies."),
         ("TeamKill", "%1 mows down %3 teammate, %2"), ("TeamKill", "%1 killed %3 teammate, %2 with a mine."),
     };
-    static readonly (string Cat, Regex Re)[] Patterns = Templates.Select(t => (t.Cat, new Regex("^" +
+    // Stock's, then the mods' own (ModDeathMessages.cs) whatever mod the server runs: a match also needs both names in
+    // the roster. Fixed is a template's longest fixed text, a cheap test before its regex.
+    static readonly (string Cat, string Fixed, Regex Re)[] Patterns = Templates.Concat(ModDeathMessages.Templates.Select(m => (m.Cat, m.Text))).Select(t => (t.Cat,
+        Regex.Split(t.Text, "%[1-4]").OrderByDescending(s => s.Length).First(), new Regex("^" +
         Regex.Replace(Regex.Escape(t.Text), @"%([1-4])", m => m.Groups[1].Value switch
         {
             "1" => "(?<k>.+?)",
@@ -126,6 +152,14 @@ sealed class DemoInfoBuilder
     readonly HashSet<string> _names = new(StringComparer.Ordinal);
     readonly Dictionary<(uint, string), string> _deathTexts = new();
     DemoMatch _match;
+    // Every DemoMatch gets the next sequence number; events carry it until Finish maps it to the Matches index.
+    int _seq;
+    readonly Dictionary<int, int> _matchIndex = new();
+    readonly List<(FactEvent Event, int Seq)> _events = new();
+    Dictionary<int, (string Name, int Team, int Connection)> _slots = new();
+    DemoMatch NewMatch(uint ms) { _seq++; return new DemoMatch { StartMs = ms }; }
+    void Fact(uint ms, string type, string player = null, string other = null, int? team = null, string detail = null, int? client = null) =>
+        _events.Add((new FactEvent(ms, null, type, player, other, team, detail, client), _seq));
     Dictionary<string, DemoPlayerStats> _stats = new(StringComparer.Ordinal);
     int _rosterVersion = -1, _missionResets = -1;
     // Flag state per team: 0 at base, 1 carried, 2 in the field; who carries it and who carried it this run.
@@ -167,6 +201,27 @@ sealed class DemoInfoBuilder
         }
         if (_stream.RosterVersion == _rosterVersion) return;
         _rosterVersion = _stream.RosterVersion;
+        // By client slot, so a rename in place reads as a rename, not a leave and a join.
+        // A slot taken by a new connection since the last sync is a leave and a join, not a rename.
+        var slots = new Dictionary<int, (string Name, int Team, int Connection)>();
+        foreach (var (id, p) in _stream.Players)
+        {
+            if (string.IsNullOrWhiteSpace(p.Name)) continue;
+            if (_slots.TryGetValue(id, out var was) && was.Connection != p.Connection)
+            {
+                Fact(ms, "leave", was.Name, team: was.Team, client: id);
+                _slots.Remove(id);
+            }
+            if (!_slots.TryGetValue(id, out was)) Fact(ms, "join", p.Name, team: p.Team, client: id);
+            else
+            {
+                if (was.Name != p.Name) Fact(ms, "rename", p.Name, was.Name, client: id);
+                if (was.Team != p.Team) Fact(ms, "team", p.Name, team: p.Team, client: id);
+            }
+            slots[id] = (p.Name, p.Team, p.Connection);
+        }
+        foreach (var (id, was) in _slots) if (!slots.ContainsKey(id)) Fact(ms, "leave", was.Name, team: was.Team, client: id);
+        _slots = slots;
         var present = new HashSet<string>(StringComparer.Ordinal);
         foreach (var p in _stream.Players.Values)
         {
@@ -195,12 +250,14 @@ sealed class DemoInfoBuilder
     {
         if (dropCurrent) foreach (var s in _stats.Values) { if (s.Present) CloseSpan(s, ms); }
         else EndMatch(ms);
-        _match = new DemoMatch { Mission = mission, Type = type, StartMs = ms };
+        _match = NewMatch(ms);
+        _match.Mission = mission; _match.Type = type;
         var carry = _stats.Values.Where(s => s.Present).Select(s => (s.Name, s.SpanTeam)).ToList();
         _stats = new Dictionary<string, DemoPlayerStats>(StringComparer.Ordinal);
         foreach (var (name, team) in carry) { var s = Stat(name); s.Present = true; s.SpanTeam = team; s.SpanStart = ms; }
         _flags.Clear();
         _objFlags.Clear();
+        _carrying.Clear(); _carries.Clear(); _flagInField = _hadTake = false;
         _teamScore.Clear();
         _hadServerScore = false;
     }
@@ -213,6 +270,17 @@ sealed class DemoInfoBuilder
         _flags.Clear();
         foreach (var f in _objFlags.Values) if (f.Carrier != null) Stat(f.Carrier).FlagMs += ms - f.Since;
         _objFlags.Clear();
+        foreach (var name in _carrying.Keys.ToList()) OnCarry(ms, name, false);
+        // No take messages this match (Team Rabbit announces none): the sheet's grabs, pickups and flag time come from
+        // the carry bit instead.
+        if (!_hadTake)
+            foreach (var c in _carries)
+            {
+                var s = Stat(c.Name);
+                if (c.Pickup) s.Pickups++; else s.Grabs++;
+                s.FlagMs += c.Held;
+                Fact(c.Start, c.Pickup ? "pickup" : "grab", c.Name, detail: "3d");
+            }
         _match.EndMs = ms;
         // Team scores as the timeline has them (score packets, and captures since a stale 1.11 one), when the server
         // sent any during this match, unless it announced them in messages (team deathmatch).
@@ -232,10 +300,13 @@ sealed class DemoInfoBuilder
             s.Efficiency = s.Kills + s.BoardDeaths > 4 ? 100 * s.Kills / (s.Kills + s.BoardDeaths) : 0;
             s.Score = s.Kills - (s.Suicides - s.NoKillerDeaths) - s.TeamKills;
         }
-        _match.Players = _stats.Values.Where(s => s.TeamMs.Count > 0 || s.Kills + s.Deaths + s.Suicides + s.Caps + s.Grabs + s.Pickups + s.Drops + s.Returns > 0).ToList();
+        _match.Players = _stats.Values.Where(s => s.TeamMs.Count > 0 || s.Kills + s.Deaths + s.Suicides + s.Caps + s.Grabs + s.Pickups + s.Drops + s.Returns + s.DuelWins + s.DuelLosses > 0).ToList();
         // A sheet only for a match where something happened; every mission still shows in Missions.
-        if (_match.Players.Any(p => p.Kills + p.Suicides + p.TeamKills + p.Caps + p.Grabs > 0) || _match.Rounds.Count > 0 || _match.Caps.Count > 0)
+        if (_match.Players.Any(p => p.Kills + p.Suicides + p.TeamKills + p.Caps + p.Grabs + p.DuelWins > 0) || _match.Rounds.Count > 0 || _match.Caps.Count > 0)
+        {
+            _matchIndex[_seq] = _info.Matches.Count;
             _info.Matches.Add(_match);
+        }
         _match = null;
     }
 
@@ -256,16 +327,17 @@ sealed class DemoInfoBuilder
     }
 
     // A centre/bottom print: "Mission: <name> Mission Type: <type>".
-    public void OnNotice(uint ms, string text)
+    public void OnNotice(uint ms, string kind, string text)
     {
         Sync(ms);
+        _info.Prints.Add(new FactPrint(ms, kind, text));
         var m = Regex.Match(Regex.Replace(text, "<[^>]*>", ""), @"Mission:\s*(.+?)\s+Mission Type:\s*([^\n]+)");
         if (m.Success) SetMission(m.Groups[1].Value.Trim(), m.Groups[2].Value.Trim());
     }
 
     void SetMission(string name, string type)
     {
-        _match ??= new DemoMatch();
+        _match ??= NewMatch(0);
         _match.Mission ??= name;
         if (type != null) _match.Type ??= type;
         var last = _info.Missions.LastOrDefault();
@@ -277,8 +349,9 @@ sealed class DemoInfoBuilder
     // A death message classified by the stock templates; null when it is not one.
     public DeathMessage Classify(string text)
     {
-        foreach (var (cat, re) in Patterns)
+        foreach (var (cat, fixedText, re) in Patterns)
         {
+            if (!text.Contains(fixedText, StringComparison.Ordinal)) continue;
             var m = re.Match(text);
             if (!m.Success) continue;
             string k = m.Groups["k"].Success ? m.Groups["k"].Value : null, v = m.Groups["v"].Success ? m.Groups["v"].Value : null;
@@ -303,7 +376,7 @@ sealed class DemoInfoBuilder
     {
         Sync(ms);
         _now = ms;
-        _match ??= new DemoMatch { StartMs = ms };
+        _match ??= NewMatch(ms);
         if (text == "Match started.")
         {
             // Warm-up does not count: restart the sheet with the players as they stand.
@@ -311,12 +384,13 @@ sealed class DemoInfoBuilder
             _match.Started = true;
             return null;
         }
+        if (DuelMessage(ms, text)) return null;
         if (msgType != 0) { FlagMessage(ms, text, msgType); return null; }
         var d = Classify(text);
         if (d != null)
         {
             _deathTexts[(ms, text)] = d.Victim;
-            Apply(d);
+            Apply(d, ms);
             return d;
         }
         // Carrier kills are inferred from the kill and the drop; the server's bonus line would count them twice.
@@ -332,8 +406,26 @@ sealed class DemoInfoBuilder
         return null;
     }
 
-    void Apply(DeathMessage d)
+    // Duel mods (DuelMOD.cs and its copies, type 1 to all when a duelist dies): "W has triumphed over L!", some adding
+    // " (01:47)" or health, ammo and accuracy in brackets. Both must be players: the team-duel variant names teams.
+    static readonly Regex DuelResult = new(@"^(.+) has triumphed over (.+?)!(?: *\((.*)\))?$", RegexOptions.CultureInvariant);
+    bool DuelMessage(uint ms, string text)
     {
+        var m = DuelResult.Match(text);
+        if (!m.Success) return false;
+        string winner = Who(m.Groups[1].Value), loser = Who(m.Groups[2].Value);
+        if (!_names.Contains(winner) || !_names.Contains(loser)) return false;
+        Stat(winner).DuelWins++; Stat(loser).DuelLosses++;
+        Fact(ms, "duel", winner, loser, detail: m.Groups[3].Success ? m.Groups[3].Value : null);
+        return true;
+    }
+
+    // A server message as received, for the facts export.
+    public void OnRawMessage(uint ms, int from, int msgType, string text) => _info.Messages.Add(new FactMessage(ms, from, msgType, text));
+
+    void Apply(DeathMessage d, uint ms)
+    {
+        Fact(ms, d.Kind.ToLowerInvariant(), d.Killer ?? d.Victim, d.Killer != null ? d.Victim : null, detail: d.Category);
         void Weapon(string name, int slot) { var s = Stat(name); if (!s.Weapons.TryGetValue(d.Category, out var kd)) s.Weapons[d.Category] = kd = new int[2]; kd[slot]++; }
         switch (d.Kind)
         {
@@ -348,7 +440,7 @@ sealed class DemoInfoBuilder
                 // A flag carrier kill: the victim carries a flag, or dropped one just before this message.
                 if (_flags.Values.Any(f => f.State == 1 && f.Carrier == d.Victim) ||
                     (_lastDrop.TryGetValue(d.Victim, out uint dropMs) && _now - dropMs <= 1000))
-                    Stat(d.Killer).CarrierKills++;
+                { Stat(d.Killer).CarrierKills++; Fact(ms, "carrierkill", d.Killer, d.Victim); }
                 else _lastKill[d.Victim] = (d.Killer, _now);
                 break;
         }
@@ -358,31 +450,58 @@ sealed class DemoInfoBuilder
     uint _now;
 
     // A kill that only a mod's own wording reports, paired by name with a death.
-    public void OnOtherKill(string killer, string victim)
+    public void OnOtherKill(uint ms, string killer, string victim)
     {
-        Apply(new DeathMessage("Kill", "Other", killer, victim));
+        Apply(new DeathMessage("Kill", "Other", killer, victim), ms);
     }
 
     // A round, game or match win ("Intensive has won the game"); returns the team or -1.
-    public int OnRoundWin(string team)
+    public int OnRoundWin(uint ms, string team)
     {
         int t = TeamByName(team);
+        Fact(ms, "round", team: t, detail: team);
         if (t >= 0 && _match != null) _match.Rounds[Key(t)] = (_match.Rounds.TryGetValue(Key(t), out int n) ? n : 0) + 1;
         return t;
     }
 
     readonly Dictionary<int, int> _teamScore = new();
     bool _hadServerScore;
-    public void OnTeamScore(int team, int score, bool fromServer = false)
+    public void OnTeamScore(uint ms, int team, int score, bool fromServer = false)
     {
+        if (!_teamScore.TryGetValue(team, out int was) || was != score)
+            Fact(ms, "score", other: score.ToString(CultureInfo.InvariantCulture), team: team, detail: fromServer ? "server" : null);
         _teamScore[team] = score;
         if (fromServer && score != 0) _hadServerScore = true;
     }
 
+    // A tower capture or destroyed objective (the message in Detail).
+    public void OnObjective(uint ms, int team, string who, string text)
+    {
+        Fact(ms, "objective", Who(who), team: team, detail: text);
+        TallyObjective(team);
+    }
+
     // A tower or objective capture for the capper's team.
-    public void OnObjective(int team)
+    void TallyObjective(int team)
     {
         if (team >= 0 && _match != null) _match.Caps[Key(team)] = (_match.Caps.TryGetValue(Key(team), out int n) ? n : 0) + 1;
+    }
+
+    // The 3D carry bit (a player ghost's flag image), by name: who holds a flag since when, and this match's spans.
+    // A carry starting while a dropped flag lies in the field is a pickup.
+    // ponytail: one flag in the field at most; a mode with two flags and no take messages would need per-flag tracking.
+    readonly Dictionary<string, (uint Since, bool Pickup)> _carrying = new(StringComparer.Ordinal);
+    readonly List<(uint Start, string Name, uint Held, bool Pickup)> _carries = new();
+    bool _flagInField, _hadTake;
+    public void OnCarry(uint ms, string name, bool carrying)
+    {
+        if (carrying) _carrying.TryAdd(name, (ms, _flagInField));
+        else if (_carrying.Remove(name, out var c))
+        {
+            _carries.Add((c.Since, name, ms - c.Since, c.Pickup));
+            Fact(c.Since, "carry", name, detail: (ms - c.Since).ToString(CultureInfo.InvariantCulture));
+            _flagInField = true;
+        }
     }
 
     void FlagMessage(uint ms, string text, int msgType)
@@ -391,11 +510,25 @@ sealed class DemoInfoBuilder
         (int State, string Carrier, uint Since, List<string> Run) F(int team) => _flags.TryGetValue(team, out var f) ? f : (0, null, 0, new List<string>());
         void EndCarry(int team) { var f = F(team); if (f.State == 1 && f.Carrier != null) Stat(f.Carrier).FlagMs += ms - f.Since; }
         if (ObjectiveFlagMessage(ms, text)) return;
+        // Hunters (FlagHunter.cs and its copies): flags returned to the Nexus. "You returned", "Teammate/Enemy X has
+        // returned" in team mode, "X has returned" in free-for-all. Each return is a cap.
+        if ((m = Regex.Match(text, @"^(?:You|(.+?) has) returned (\d+) flags? for a score of (\d+)!")).Success)
+        {
+            string who = m.Groups[1].Success ? m.Groups[1].Value : PovName;
+            if (who != null && !_names.Contains(who) && Regex.Match(who, "^(?:Teammate|Enemy) (.+)$") is { Success: true } p) who = p.Groups[1].Value;
+            if (who == null || !_names.Contains(who)) return;
+            Stat(who).Caps++;
+            Fact(ms, "cap", who, m.Groups[3].Value, detail: m.Groups[2].Value);
+            TallyObjective(TeamOf(who));
+            return;
+        }
         if ((m = Regex.Match(text, @"^(.+?) took the (.+) flag!")).Success)
         {
             int team = TeamByName(m.Groups[2].Value); if (team < 0) return;
             string who = Who(m.Groups[1].Value); var f = F(team);
+            _hadTake = true;
             if (f.State == 2) Stat(who).Pickups++; else { Stat(who).Grabs++; f.Run = new List<string>(); }
+            Fact(ms, f.State == 2 ? "pickup" : "grab", who, team: team);
             f.Run.Add(who);
             _flags[team] = (1, who, ms, f.Run);
         }
@@ -404,9 +537,10 @@ sealed class DemoInfoBuilder
             int team = TeamByName(m.Groups[2].Value); if (team < 0) return;
             string who = Who(m.Groups[1].Value);
             EndCarry(team); Stat(who).Drops++;
+            Fact(ms, "drop", who, team: team);
             _lastDrop[who] = ms;
             // Killed first, the flag dropped after: that kill was a carrier kill.
-            if (_lastKill.Remove(who, out var k) && ms - k.Ms <= 1000) Stat(k.Killer).CarrierKills++;
+            if (_lastKill.Remove(who, out var k) && ms - k.Ms <= 1000) { Stat(k.Killer).CarrierKills++; Fact(ms, "carrierkill", k.Killer, who); }
             _flags[team] = (2, null, ms, F(team).Run);
         }
         else if ((m = Regex.Match(text, @"^(.+?) captured the (.+) flag!")).Success)
@@ -414,7 +548,8 @@ sealed class DemoInfoBuilder
             int team = TeamByName(m.Groups[2].Value); if (team < 0) return;
             string who = Who(m.Groups[1].Value);
             EndCarry(team); Stat(who).Caps++;
-            foreach (var helper in F(team).Run.Distinct()) if (helper != who) Stat(helper).Assists++;
+            Fact(ms, "cap", who, team: team);
+            foreach (var helper in F(team).Run.Distinct()) if (helper != who) { Stat(helper).Assists++; Fact(ms, "assist", helper, team: team); }
             int capTeam = TeamOf(who);
             if (capTeam >= 0 && _match != null) _match.Caps[Key(capTeam)] = (_match.Caps.TryGetValue(Key(capTeam), out int n) ? n : 0) + 1;
             _flags.Remove(team);
@@ -425,17 +560,26 @@ sealed class DemoInfoBuilder
             string who = Who(m.Groups[1].Value); var s = Stat(who);
             s.Returns++;
             // A standoff return: the returner's team holds the other flag at the same moment.
-            if (_flags.Any(kv => kv.Key != team && kv.Value.State == 1 && kv.Value.Carrier != null && TeamOf(kv.Value.Carrier) == team)) s.StandoffReturns++;
+            bool standoff = _flags.Any(kv => kv.Key != team && kv.Value.State == 1 && kv.Value.Carrier != null && TeamOf(kv.Value.Carrier) == team);
+            if (standoff) s.StandoffReturns++;
+            Fact(ms, "return", who, team: team, detail: standoff ? "standoff" : null);
             EndCarry(team); _flags.Remove(team);
         }
         else if ((m = Regex.Match(text, @"^The (.+) flag was returned to base")).Success)
         {
-            int team = TeamByName(m.Groups[1].Value); if (team >= 0) { EndCarry(team); _flags.Remove(team); }
+            int team = TeamByName(m.Groups[1].Value); if (team >= 0) { EndCarry(team); _flags.Remove(team); Fact(ms, "flagreset", team: team); }
         }
         else if (text.StartsWith("Your flag was returned to base", StringComparison.Ordinal))
         {
             int team = _stream.Players.TryGetValue(_povId, out var me) ? me.Team : -1;
-            if (team >= 0) { EndCarry(team); _flags.Remove(team); }
+            if (team >= 0) { EndCarry(team); _flags.Remove(team); Fact(ms, "flagreset", team: team); }
+        }
+        // Stock's third auto-return wording (its typo included), sent to the recorder: the other team's flag, known with two teams.
+        else if (text.StartsWith("The enemy flag was returned to thier base", StringComparison.Ordinal))
+        {
+            int mine = _stream.Players.TryGetValue(_povId, out var me) ? me.Team : -1;
+            var others = _stream.Teams.Keys.Where(t => t >= 0 && t != mine).ToList();
+            if (mine >= 0 && others.Count == 1) { EndCarry(others[0]); _flags.Remove(others[0]); Fact(ms, "flagreset", team: others[0]); }
         }
     }
 
@@ -449,7 +593,10 @@ sealed class DemoInfoBuilder
         if ((m = Regex.Match(text, @"^(.+?) took (.+?)(?: from the .+ team)?\.(?:~w\S*)?$")).Success)
         {
             string who = Who(m.Groups[1].Value), flag = m.Groups[2].Value;
-            if (_objFlags.TryGetValue(flag, out var f) && f.Dropped) Stat(who).Pickups++; else Stat(who).Grabs++;
+            bool pickup = _objFlags.TryGetValue(flag, out var f) && f.Dropped;
+            _hadTake = true;
+            if (pickup) Stat(who).Pickups++; else Stat(who).Grabs++;
+            Fact(ms, pickup ? "pickup" : "grab", who, detail: flag);
             _objFlags[flag] = (false, who, ms);
             return true;
         }
@@ -458,7 +605,8 @@ sealed class DemoInfoBuilder
         {
             string who = Who(m.Groups[1].Value), flag = m.Groups[2].Value;
             EndCarry(flag); Stat(who).Drops++; _lastDrop[who] = ms;
-            if (_lastKill.Remove(who, out var k) && ms - k.Ms <= 1000) Stat(k.Killer).CarrierKills++;
+            Fact(ms, "drop", who, detail: flag);
+            if (_lastKill.Remove(who, out var k) && ms - k.Ms <= 1000) { Stat(k.Killer).CarrierKills++; Fact(ms, "carrierkill", k.Killer, who); }
             _objFlags[flag] = (true, null, ms);
             return true;
         }
@@ -466,13 +614,22 @@ sealed class DemoInfoBuilder
         {
             string who = Who(m.Groups[1].Value), flag = m.Groups[2].Value;
             EndCarry(flag); Stat(who).Caps++; _objFlags.Remove(flag);
-            OnObjective(TeamOf(who));
+            Fact(ms, "cap", who, detail: flag);
+            TallyObjective(TeamOf(who));
             return true;
         }
         // "... was not put in a flag stand in time!", "You didn't get <flag> to a flag stand in time!" (flag-original.cs)
         if (text.Contains("returned to its initial position", StringComparison.Ordinal) || text.Contains("a flag stand in time", StringComparison.Ordinal))
         {
-            foreach (var flag in _objFlags.Keys.Where(f => text.Contains(f, StringComparison.Ordinal)).ToList()) { EndCarry(flag); _objFlags.Remove(flag); }
+            foreach (var flag in _objFlags.Keys.Where(f => text.Contains(f, StringComparison.Ordinal)).ToList()) { EndCarry(flag); _objFlags.Remove(flag); Fact(ms, "flagreset", detail: flag); }
+            return true;
+        }
+        // Rabbit and Team Rabbit's single flag, and the second line of "The flag was dropped outside the mission area" (flag.cs).
+        if (text.StartsWith("The flag was returned to base", StringComparison.Ordinal) || text.StartsWith("and was returned to base", StringComparison.Ordinal))
+        {
+            foreach (var flag in _objFlags.Keys) EndCarry(flag);
+            _objFlags.Clear(); _flagInField = false;
+            Fact(ms, "flagreset");
             return true;
         }
         return false;
@@ -490,6 +647,9 @@ sealed class DemoInfoBuilder
             _info.TeamNames.Add(_stream.Teams.TryGetValue(t, out var ti) && !string.IsNullOrWhiteSpace(ti.Name) ? ti.Name : $"Team {t}");
         _info.Players = _seen.Values.OrderBy(p => p.Teams.Max()).ThenBy(p => p.Name, StringComparer.OrdinalIgnoreCase).ToList();
         _info.StatsHtml = DemoStatsPage.Html(_info);
+        // A late-paired kill (OnOtherKill) is logged after later events: stable sort by time.
+        _info.Events = _events.Select(e => e.Event with { Match = _matchIndex.TryGetValue(e.Seq, out int i) ? i : null })
+            .OrderBy(e => e.Ms).ToList();
         return _info;
     }
 }
@@ -572,16 +732,19 @@ h2{font-size:15px;margin:18px 4px 4px}p.note{margin:4px;color:#444}";
             }
             b.Append("</table>");
 
-            b.Append($"<table class=\"stats\"><tr><th colspan=\"{(dm ? 16 : 20)}\">Match Stats</th></tr><tr class=\"title\"><td class=\"t\">Player</td><td>Rating</td><td>K/D</td>");
+            // Duel mods' results, as wins/losses, only where there were any.
+            bool duels = m.Players.Any(p => p.DuelWins + p.DuelLosses > 0);
+            b.Append($"<table class=\"stats\"><tr><th colspan=\"{(dm ? 16 : 20) + (duels ? 1 : 0)}\">Match Stats</th></tr><tr class=\"title\"><td class=\"t\">Player</td><td>Rating</td><td>K/D</td>");
             foreach (var c in DemoInfoBuilder.ColumnsFor(dm)) b.Append($"<td>{c}</td>");
-            b.Append(dm ? "<td>Suic</td><td>TK</td><td>Deaths</td><td>Efficiency</td><td>Score</td></tr>"
-                : "<td>Suic</td><td>TK</td><td>CKill</td><td>Grb</td><td>Pckup</td><td>Drp</td><td>Ret</td><td>Stdoff Ret</td><td>Assists</td><td>Cap</td></tr>");
+            b.Append(dm ? "<td>Suic</td><td>TK</td><td>Deaths</td><td>Efficiency</td><td>Score</td>"
+                : "<td>Suic</td><td>TK</td><td>CKill</td><td>Grb</td><td>Pckup</td><td>Drp</td><td>Ret</td><td>Stdoff Ret</td><td>Assists</td><td>Cap</td>");
+            b.Append(duels ? "<td>Duels W/L</td></tr>" : "</tr>");
             foreach (var t in playTeams)
             {
                 var rows = m.Players.Where(p => p.Team == t).ToList();
                 if (ffa) rows = rows.OrderByDescending(p => p.Efficiency).ThenByDescending(p => p.Kills).ToList();
                 int alt = 1;
-                foreach (var p in rows) StatRow(b, $"alt{alt ^= 1}", E(p.Name), p, dm);
+                foreach (var p in rows) StatRow(b, $"alt{alt ^= 1}", E(p.Name), p, dm, duels);
                 var tot = new DemoPlayerStats();
                 foreach (var p in rows)
                 {
@@ -589,9 +752,10 @@ h2{font-size:15px;margin:18px 4px 4px}p.note{margin:4px;color:#444}";
                     tot.Rating += p.Rating; tot.Kills += p.Kills; tot.Deaths += p.Deaths; tot.Suicides += p.Suicides; tot.TeamKills += p.TeamKills; tot.TeamKilled += p.TeamKilled;
                     tot.CarrierKills += p.CarrierKills; tot.Grabs += p.Grabs; tot.Pickups += p.Pickups; tot.Drops += p.Drops; tot.Returns += p.Returns;
                     tot.StandoffReturns += p.StandoffReturns; tot.Assists += p.Assists; tot.Caps += p.Caps;
+                    tot.DuelWins += p.DuelWins; tot.DuelLosses += p.DuelLosses;
                     foreach (var (c, kd) in p.Weapons) { if (!tot.Weapons.TryGetValue(c, out var a)) tot.Weapons[c] = a = new int[2]; a[0] += kd[0]; a[1] += kd[1]; }
                 }
-                if (!ffa) StatRow(b, "total", E(Team(t)) + " Totals", tot, dm);
+                if (!ffa) StatRow(b, "total", E(Team(t)) + " Totals", tot, dm, duels);
             }
             b.Append("</table></div>");
         }
@@ -602,13 +766,14 @@ h2{font-size:15px;margin:18px 4px 4px}p.note{margin:4px;color:#444}";
         return b.ToString();
     }
 
-    static void StatRow(StringBuilder b, string cls, string name, DemoPlayerStats p, bool dm)
+    static void StatRow(StringBuilder b, string cls, string name, DemoPlayerStats p, bool dm, bool duels)
     {
         b.Append($"<tr class=\"{cls}\"><td class=\"t\">{name}</td><td>{p.Rating}</td><td>{p.Kills}/{p.Deaths}</td>");
         foreach (var c in DemoInfoBuilder.ColumnsFor(dm)) b.Append($"<td>{Kd(p.Weapons.GetValueOrDefault(c))}</td>");
         b.Append($"<td>{p.Suicides}</td><td>{p.TeamKills}/{p.TeamKilled}</td>");
         // Kills are in K/D; Deaths is the scoreboard's (suicides and team kills included).
-        b.Append(dm ? $"<td>{p.BoardDeaths}</td><td>{(cls == "total" ? "" : p.Efficiency + "%")}</td><td>{p.Score}</td></tr>"
-            : $"<td>{p.CarrierKills}</td><td>{p.Grabs}</td><td>{p.Pickups}</td><td>{p.Drops}</td><td>{p.Returns}</td><td>{p.StandoffReturns}</td><td>{p.Assists}</td><td>{p.Caps}</td></tr>");
+        b.Append(dm ? $"<td>{p.BoardDeaths}</td><td>{(cls == "total" ? "" : p.Efficiency + "%")}</td><td>{p.Score}</td>"
+            : $"<td>{p.CarrierKills}</td><td>{p.Grabs}</td><td>{p.Pickups}</td><td>{p.Drops}</td><td>{p.Returns}</td><td>{p.StandoffReturns}</td><td>{p.Assists}</td><td>{p.Caps}</td>");
+        b.Append(duels ? $"<td>{p.DuelWins}/{p.DuelLosses}</td></tr>" : "</tr>");
     }
 }

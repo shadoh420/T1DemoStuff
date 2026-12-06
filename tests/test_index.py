@@ -53,7 +53,19 @@ def message_packet(arguments):
     return w.to_bytes()
 
 
-def scene_and_wire_packets():
+def write_flag_image(w, image_type, initial):
+    # images block with only image 2 (the flag slot) sent; Type is written as type + 1
+    w.flag(True)
+    for i in range(8):
+        w.flag(i == 2)
+        if i == 2:
+            w.u(image_type + 1, 8); w.flag(False); w.flag(False); w.flag(False); w.u(0, 3)  # type, team, trigger, ammo, fire
+            if initial:
+                w.flag(False)  # firing
+
+
+def scene_and_wire_packets(flag_images=None):
+    # flag_images: (first, second) image 2 type for the Player ghost in each packet, -1 for none
     packets = []
 
     # Packet 1: PlayerAdd (1099), SimMessage (1025), SelectCommander (1110),
@@ -126,7 +138,10 @@ def scene_and_wire_packets():
     w.flag(False)  # anim
     w.flag(False)  # recharge
     w.flag(False); w.flag(False)  # pda, crouch
-    w.flag(False)  # images
+    if flag_images:
+        write_flag_image(w, flag_images[0], True)
+    else:
+        w.flag(False)  # images
 
     w.flag(False)  # end ghosts
     packets.append((100, w.to_bytes()))
@@ -176,20 +191,24 @@ def scene_and_wire_packets():
     w2.u(15, 4); w2.u(0, 4); w2.u(0, 4); w2.u(0, 4)
     w2.flag(True); w2.flag(False); w2.flag(False)  # jet=True
     w2.u(100, 7); w2.u(0, 4); w2.flag(False)
-    w2.flag(False); w2.flag(False); w2.flag(False); w2.flag(False); w2.flag(False)  # anim, recharge, pda, crouch, images
+    w2.flag(False); w2.flag(False); w2.flag(False); w2.flag(False)  # anim, recharge, pda, crouch
+    if flag_images:
+        write_flag_image(w2, flag_images[1], False)
+    else:
+        w2.flag(False)  # images
     w2.flag(False)  # end ghosts
     packets.append((2500, w2.to_bytes()))
 
     return packets
 
 
-def run_index(recording_bytes):
+def run_index(recording_bytes, mode="--index"):
     project = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory() as folder:
         rec = Path(folder) / "test.rec"
         rec.write_bytes(recording_bytes)
         return json.loads(subprocess.check_output(
-            ["dotnet", str(project / "bin/Release/net8.0/T1DemoStudio.dll"), "--index", str(rec)]))
+            ["dotnet", str(project / "bin/Release/net8.0/T1DemoStudio.dll"), mode, str(rec)]))
 
 
 class IndexTest(unittest.TestCase):
@@ -582,6 +601,172 @@ class IndexTest(unittest.TestCase):
         kinds = sorted(a["Kind"] for a in result["Scene"]["Actors"])
         self.assertEqual(kinds, ["Player", "Projectile"])
         self.assertIn("«sigh»", result["Marks"][0]["Text"])
+
+    def test_mod_death_messages(self):
+        # Renegades' own $deathMsg wording (ModDeathMessages.cs) counts like stock's; a non-death line naming two does not
+        w = BitWriter()
+        w.u(0, 2); w.flag(True)
+        for team, name in enumerate(["Red", "Blue"]):
+            w.flag(True); w.flag(False); w.u(1103 - 1024, 7); w.u(0, 32); w.u(team, 32); w.string(name); w.string("base")
+        for slot, (name, team) in enumerate([("Ada", 0), ("Bea", 1)]):
+            w.flag(True); w.flag(False); w.u(1099 - 1024, 7); w.u(2048 + slot, 32); w.flag(False)
+            w.string(name); w.string("base"); w.string("female1"); w.u(0, 1); w.u(0, 32); w.flag(True); w.u(team, 3)
+        w.flag(False); w.flag(False); w.flag(False)
+        packets = [w.to_bytes()]
+        for text in ["Bea sends Ada home in a small cardboard box", "Ada has an attack of the dumbass",
+                     "Ada was teamchanged by Bea."]:
+            s = BitWriter()
+            s.u(0, 2); s.flag(True)
+            s.flag(True); s.flag(False); s.u(1107 - 1024, 7); s.u(0, 12); s.u(0, 5); s.string(text)
+            s.flag(False); s.flag(False); s.flag(False)
+            packets.append(s.to_bytes())
+        recording = bytearray(8)
+        for index, packet in enumerate(packets, 1):
+            recording.extend(struct.pack("<IBH", 100 * index, 255, len(packet)) + packet)
+        recording.extend(struct.pack("<I", 0xffffffff))
+        facts = run_index(recording, "--facts")
+        deaths = [(e["Type"], e.get("Player"), e.get("Other"), e.get("Detail")) for e in facts["Events"]
+                  if e["Type"] in ("kill", "suicide", "death", "teamkill")]
+        self.assertEqual(deaths, [("kill", "Bea", "Ada", "Xplosv"), ("suicide", "Ada", None, "Suicide")])
+
+    def test_duel_results(self):
+        # DuelMOD.cs: "W has triumphed over L!" (type 1), with optional bracketed stats; both must be players
+        w = BitWriter()
+        w.u(0, 2); w.flag(True)
+        for slot, name in enumerate(["Ada", "OpTioN!"]):
+            w.flag(True); w.flag(False); w.u(1099 - 1024, 7); w.u(2048 + slot, 32); w.flag(False)
+            w.string(name); w.string("base"); w.string("female1"); w.u(0, 1); w.u(0, 32); w.flag(True); w.u(0, 3)
+        w.flag(False); w.flag(False); w.flag(False)
+        packets = [w.to_bytes()]
+        for text in ["Ada has triumphed over OpTioN!!",
+                     "OpTioN! has triumphed over Ada! (Health: 68.83% Ammo: 143.% Accuracy: 37% 00:14)",
+                     "Ada has triumphed over OpTioN!! (00:15)", " has triumphed over Ada!", "Red (3) has triumphed over Blue (1) !"]:
+            s = BitWriter()
+            s.u(0, 2); s.flag(True)
+            s.flag(True); s.flag(False); s.u(1107 - 1024, 7); s.u(0, 12); s.u(1, 5); s.string(text)
+            s.flag(False); s.flag(False); s.flag(False)
+            packets.append(s.to_bytes())
+        recording = bytearray(8)
+        for index, packet in enumerate(packets, 1):
+            recording.extend(struct.pack("<IBH", 100 * index, 255, len(packet)) + packet)
+        recording.extend(struct.pack("<I", 0xffffffff))
+        facts = run_index(recording, "--facts")
+        self.assertEqual([(e["Player"], e["Other"], e.get("Detail")) for e in facts["Events"] if e["Type"] == "duel"],
+                         [("Ada", "OpTioN!", None), ("OpTioN!", "Ada", "Health: 68.83% Ammo: 143.% Accuracy: 37% 00:14"),
+                          ("Ada", "OpTioN!", "00:15")])
+        sheet = {p["Name"]: p for p in facts["Matches"][0]["Players"]}
+        self.assertEqual((sheet["Ada"]["DuelWins"], sheet["Ada"]["DuelLosses"]), (2, 1))
+        self.assertEqual((sheet["OpTioN!"]["DuelWins"], sheet["OpTioN!"]["DuelLosses"]), (1, 2))
+        self.assertIn("<td>Duels W/L</td>", run_index(recording)["Info"]["StatsHtml"])
+
+    def test_hunters_flag_returns(self):
+        # FlagHunter.cs: each return to the Nexus is a cap; the recorder (Ada) reads "You", others "Teammate/Enemy X"
+        w = BitWriter()
+        w.u(0, 2); w.flag(True)
+        for slot, name in enumerate(["Ada", "Enemy Bea", "Cy"]):
+            w.flag(True); w.flag(False); w.u(1099 - 1024, 7); w.u(2048 + slot, 32); w.flag(False)
+            w.string(name); w.string("base"); w.string("female1"); w.u(0, 1); w.u(0, 32); w.flag(True); w.u(0, 3)
+        w.flag(False); w.flag(False); w.flag(False)
+        packets = [w.to_bytes()]
+        for kind, text in [(1, "You returned 6 flags for a score of 21!~wflagreturn.wav"), (0, "Enemy Bea has returned 1 flag for a score of 1!"),
+                           (0, "Teammate Cy has returned 2 flags for a score of 3!"), (0, "Teammate Dee has returned 2 flags for a score of 3!")]:
+            s = BitWriter()
+            s.u(0, 2); s.flag(True)
+            s.flag(True); s.flag(False); s.u(1107 - 1024, 7); s.u(0, 12); s.u(kind, 5); s.string(text)
+            s.flag(False); s.flag(False); s.flag(False)
+            packets.append(s.to_bytes())
+        recording = bytearray(struct.pack("<II", 2048, 2049))
+        for index, packet in enumerate(packets, 1):
+            recording.extend(struct.pack("<IBH", 100 * index, 255, len(packet)) + packet)
+        recording.extend(struct.pack("<I", 0xffffffff))
+        facts = run_index(recording, "--facts")
+        # "Enemy Bea" is a player's whole name, so its prefix stays; Dee was never in the roster
+        self.assertEqual([(e["Player"], e["Other"], e["Detail"]) for e in facts["Events"] if e["Type"] == "cap"],
+                         [("Ada", "21", "6"), ("Enemy Bea", "1", "1"), ("Cy", "3", "2")])
+        sheet = {p["Name"]: p["Caps"] for p in facts["Matches"][0]["Players"]}
+        self.assertEqual((sheet["Ada"], sheet["Enemy Bea"], sheet["Cy"]), (1, 1, 1))
+
+    def test_carry_bit_without_take_messages(self):
+        # Team Rabbit announces no takes: the Player ghost's flag image (100 ms to 2500 ms) is the grab and flag time
+        recording = bytearray(struct.pack("<II", 2048, 2049))
+        for ms, packet in scene_and_wire_packets(flag_images=(0, -1)):
+            recording.extend(struct.pack("<IBH", ms, 255, len(packet)) + packet)
+        recording.extend(struct.pack("<I", 0xffffffff))
+        facts = run_index(recording, "--facts")
+        self.assertEqual([(e["Ms"], e["Type"], e["Player"], e.get("Detail")) for e in facts["Events"] if e["Type"] in ("carry", "grab")],
+                         [(100, "carry", "Ada", "2400"), (100, "grab", "Ada", "3d")])
+        ada = facts["Matches"][0]["Players"][0]
+        self.assertEqual((ada["Name"], ada["Grabs"], ada["Pickups"], ada["FlagMs"]), ("Ada", 1, 0, 2400))
+
+    def test_facts_events_replay_to_the_sheet(self):
+        # A CTF run as server messages; the recorder is Ada (slot 2048), so "the enemy flag" is Blue's
+        def roster(players):
+            w = BitWriter()
+            w.u(0, 2); w.flag(True)
+            for slot, name, team in players:  # PlayerAdd (1099)
+                w.flag(True); w.flag(False); w.u(1099 - 1024, 7); w.u(slot, 32); w.flag(False)
+                w.string(name); w.string("base"); w.string("female1"); w.u(0, 1); w.u(0, 32); w.flag(True); w.u(team, 3)
+            w.flag(False); w.flag(False); w.flag(False)
+            return w.to_bytes()
+
+        w = BitWriter()
+        w.u(0, 2); w.flag(True)
+        for team, name in enumerate(["Red", "Blue"]):  # TeamAdd (1103)
+            w.flag(True); w.flag(False); w.u(1103 - 1024, 7); w.u(0, 32); w.u(team, 32); w.string(name); w.string("base")
+        w.flag(False); w.flag(False); w.flag(False)
+        packets = [w.to_bytes(), roster([(2048, "Ada", 0), (2049, "Bea", 1), (2050, "Cy", 0)])]
+        lines = [(0, "Ada took the Blue flag!~wflag1.wav"), (0, "Bea blasts Ada with a well-placed disc."),
+                 (0, "Ada dropped the Blue flag!"), (0, "Cy took the Blue flag!"), (0, "Cy captured the Blue flag!"),
+                 (0, "Cy took the Blue flag!"), (0, "Cy dropped the Blue flag!"),
+                 (0, "The enemy flag was returned to thier base."), (0, "Ada took the Blue flag!"), (5, "Welcome to the server")]
+        for sender, text in lines:
+            s = BitWriter()
+            s.u(0, 2); s.flag(True)
+            s.flag(True); s.flag(False); s.u(1107 - 1024, 7); s.u(sender, 12); s.u(0 if sender == 0 else 1, 5); s.string(text)
+            s.flag(False); s.flag(False); s.flag(False)
+            packets.append(s.to_bytes())
+        packets.append(roster([(2050, "Cyrus", 0)]))
+        # Bea leaves and Dee takes her slot in the same packet: a leave and a join, not a rename
+        s = BitWriter()
+        s.u(0, 2); s.flag(True)
+        s.flag(True); s.flag(False); s.u(1100 - 1024, 7); s.u(2049 - 2048, 7)  # PlayerRemove (1100)
+        s.flag(True); s.flag(False); s.u(1099 - 1024, 7); s.u(2049, 32); s.flag(False)
+        s.string("Dee"); s.string("base"); s.string("female1"); s.u(0, 1); s.u(0, 32); s.flag(True); s.u(1, 3)
+        s.flag(False); s.flag(False); s.flag(False)
+        packets.append(s.to_bytes())
+        packets.append(message_packet(("cp", "<jc><f1>Ada\n\nFlag bonus:  **** Daunting Grab ****", "4")))
+        packets.append(message_packet(("BP", "<jc>Your score: 3 points", "2")))
+        recording = bytearray(struct.pack("<II", 2048, 0))
+        for index, packet in enumerate(packets, 1):
+            recording.extend(struct.pack("<IBH", 100 * index, 255, len(packet)) + packet)
+        recording.extend(struct.pack("<I", 0xffffffff))
+
+        facts = run_index(recording, "--facts")
+        self.assertEqual(facts["Schema"], 1)
+        self.assertEqual(len(facts["Sha256"]), 64)
+        self.assertNotIn("Events", run_index(recording)["Info"])  # the page's index is unchanged
+        sheet = {p["Name"]: p for p in facts["Matches"][0]["Players"]}
+        keys = {"kill": "Kills", "grab": "Grabs", "pickup": "Pickups", "drop": "Drops", "cap": "Caps",
+                "assist": "Assists", "carrierkill": "CarrierKills"}
+        replay = {}
+        for e in facts["Events"]:
+            if e.get("Match") == 0 and e["Type"] in keys:
+                replay[(e["Player"], keys[e["Type"]])] = replay.get((e["Player"], keys[e["Type"]]), 0) + 1
+        for name, p in sheet.items():
+            for key in keys.values():
+                self.assertEqual(p[key], replay.get((name, key), 0), (name, key))
+        # The "thier base" auto-return resets Blue's flag, so Ada's last take is a grab, not a pickup
+        self.assertEqual((sheet["Ada"]["Grabs"], sheet["Ada"]["Pickups"], sheet["Bea"]["CarrierKills"]), (2, 0, 1))
+        self.assertIn({"Type": "flagreset", "Team": 1}, [{k: e[k] for k in ("Type", "Team")} for e in facts["Events"] if e["Type"] == "flagreset"])
+        self.assertTrue(any(e["Type"] == "rename" and e["Player"] == "Cyrus" and e["Other"] == "Cy" and e["Client"] == 2050
+                            for e in facts["Events"]))
+        self.assertEqual([(e["Type"], e["Player"]) for e in facts["Events"] if e.get("Client") == 2049 and e["Type"] in ("join", "leave", "rename")],
+                         [("join", "Bea"), ("leave", "Bea"), ("join", "Dee")])
+        msgs =[(m["From"], m["Text"]) for m in facts["Messages"]]
+        self.assertIn((0, "Ada took the Blue flag!~wflag1.wav"), msgs)
+        self.assertIn((5, "Welcome to the server"), msgs)
+        self.assertEqual([(p["Kind"], p["Text"]) for p in facts["Prints"]],
+                         [("cp", "<jc><f1>Ada\n\nFlag bonus:  **** Daunting Grab ****"), ("bp", "<jc>Your score: 3 points")])
 
 
 if __name__ == "__main__":

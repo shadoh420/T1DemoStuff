@@ -105,6 +105,9 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
         public string Name, Skin, Voice, ScoreText = "";
         public int Team = -1, Score, PingMs;
         public float PacketLoss;
+        // Numbers each PlayerAdd for an id not already in the roster: a new connection, even when a PlayerRemove and
+        // a PlayerAdd for the same id arrive in one packet. A PlayerAdd for a present id (a rename) keeps it.
+        public int Connection;
     }
 
     public sealed class TribesTeamInfo
@@ -200,6 +203,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
         public readonly Dictionary<int, TribesTeamInfo> Teams = new Dictionary<int, TribesTeamInfo>();
         public string ClientScoreHeading = "", TeamScoreHeading = "";
         public int RosterVersion;
+        int connections;
         public event Action<TribesSound> SoundReceived;
 
         public readonly int[] Inventory = new int[256];
