@@ -84,7 +84,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
 
     sealed class PlayerAudioTrack
     {
-        public readonly int[] FireCounts = new int[8];
+        public readonly int[] FireCounts = new int[8], ImageTypes = new int[8];
         public int WeaponItem = -2;
         public int PrevWeaponImage = -1;
         public bool Trigger;
@@ -990,7 +990,11 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                         };
                         if (pat.WeaponItem >= 0 && stream.Items.TryGetValue(pat.WeaponItem, out var initW))
                             pat.PrevWeaponImage = initW.Image;
-                        for (int slot = 0; slot < 8; slot++) pat.FireCounts[slot] = g.Player.Images[slot].FireCount;
+                        for (int slot = 0; slot < 8; slot++)
+                        {
+                            pat.FireCounts[slot] = g.Player.Images[slot].FireCount;
+                            pat.ImageTypes[slot] = g.Player.Images[slot].Type;
+                        }
                         playerAudio[g] = pat;
                     }
                     else if (hasPlayerPos && Sane(px, py, pz))
@@ -1041,6 +1045,14 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                         for (int slot = 0; slot < 8; slot++)
                         {
                             var img = g.Player.Images[slot];
+                            // A newly mounted image brings its own fire count: the change on a switch is no shot
+                            // (izzamap1part2.rec: 745 of 2,407 switches played the new weapon's fire sound).
+                            if (img.Type != pat.ImageTypes[slot])
+                            {
+                                pat.ImageTypes[slot] = img.Type;
+                                pat.FireCounts[slot] = img.FireCount;
+                                continue;
+                            }
                             if (img.Type >= 0 && img.FireCount != pat.FireCounts[slot])
                             {
                                 pat.FireCounts[slot] = img.FireCount;
@@ -1219,9 +1231,33 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                             if (Math.Abs(pr.VX) + Math.Abs(pr.VY) + Math.Abs(pr.VZ) < 0.5f) { ax = ay = az = 0; rest = 4; }
                             else az = tr.RecvVZ + Gravity * (time - tr.RecvMs) / 1000f;
                         }
+                        // A bullet (plasma, blaster, chaingun) sends its launch point and how long it had flown when it
+                        // came into scope; it explodes ExplodeMs after launch, with no position.
+                        bool bullet = g.Class == "Bullet" && !isBeam && g.HasPosition;
+                        if (bullet && pr.ElapsedMs > 0) { float e = pr.ElapsedMs / 1000f; sx += ax * e; sy += ay * e; sz += az * e; }
                         float px = pr.Exploded && pr.HasExplodePosition && Sane(pr.EX, pr.EY, pr.EZ) ? pr.EX : sx;
                         float py = pr.Exploded && pr.HasExplodePosition && Sane(pr.EX, pr.EY, pr.EZ) ? pr.EY : sy;
                         float pz = pr.Exploded && pr.HasExplodePosition && Sane(pr.EX, pr.EY, pr.EZ) ? pr.EZ : sz;
+                        // Exploded with no impact position: a bullet at ExplodeMs after launch; a disc that exploded
+                        // "here" carried along its velocity from the last sample, as on ghost deletion below.
+                        if (pr.Exploded && !(pr.HasExplodePosition && Sane(pr.EX, pr.EY, pr.EZ)) && tr.HasSample && !isBeam)
+                        {
+                            if ((tr.LastFlags & 1) != 0) { px = tr.LastX; py = tr.LastY; pz = tr.LastZ; }  // already placed
+                            else if (bullet && pr.ExplodeMs >= 0)
+                            {
+                                // The server notices the hit at the end of a 32 ms tick: one tick back is before the
+                                // surface, not up to 1.8 m (a plasma bolt's tick) inside it.
+                                float t = Math.Max(0, pr.ExplodeMs - 32) / 1000f;
+                                if (Sane(g.X + ax * t, g.Y + ay * t, g.Z + az * t)) { px = g.X + ax * t; py = g.Y + ay * t; pz = g.Z + az * t; }
+                            }
+                            else
+                            {
+                                float dt = Math.Clamp((time - tr.LastMs) / 1000f, 0f, 3.0f);
+                                float gAcc = g.Class == "Grenade" && (tr.LastFlags & 4) == 0 ? Gravity : 0f;
+                                float ex = tr.LastX + tr.LastVX * dt, ey = tr.LastY + tr.LastVY * dt, ez = tr.LastZ + tr.LastVZ * dt + 0.5f * gAcc * dt * dt;
+                                if (Sane(ex, ey, ez)) { px = ex; py = ey; pz = ez; }
+                            }
+                        }
                         int flags = (pr.Exploded ? 1 : 0) | (isBeam ? 2 : 0) | rest;
                         bool changed = !tr.HasSample || pr.Version != tr.LastVersion || flags != tr.LastFlags ||
                             Math.Abs(px - tr.LastX) + Math.Abs(py - tr.LastY) + Math.Abs(pz - tr.LastZ) > 0.1f;
