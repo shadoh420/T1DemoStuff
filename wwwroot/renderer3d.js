@@ -3130,8 +3130,15 @@
             const cfg = expConfigs[kind];
             const age = (ms - ex[0]) / 1000;
             if (age < 0 || age > cfg.dur * 1.35) continue;
-            const scale = ex[5] || 1.0;
-            const pos = [ex[1], ex[2], ex[3]];
+            const ground = [ex[1], ex[2], ex[3]];
+            // An impact on a slope facing the camera buries a flat sprite centred there (izzamap1part2.rec plasma on a
+            // hillside): draw it pulled toward the camera along the view ray, scaled down by the same ratio, so it
+            // keeps its place and size on screen. The ground ring stays at the impact point.
+            const toCam = [cam.pos[0] - ground[0], cam.pos[1] - ground[1], cam.pos[2] - ground[2]];
+            const camDist = hypot3(toCam[0], toCam[1], toCam[2]);
+            const pull = camDist > 0.5 ? Math.min(cfg.rad * (ex[5] || 1.0), camDist * 0.5) : 0;
+            const pos = pull > 0 ? add(ground, mul(toCam, pull / camDist)) : ground;
+            const scale = (ex[5] || 1.0) * (pull > 0 ? (camDist - pull) / camDist : 1);
             const spin = ((i * 1.618) % 1) * Math.PI * 2;
             // 1. Rising soft Tribes smoke plume
             if (cfg.smoke && age > 0.05) {
@@ -3151,8 +3158,8 @@
               // 3. Expanding horizontal Tribes shockwave ring (shock.bmp)
               if (cfg.ring && t < 0.75) {
                 const rt = t / 0.75;
-                const rRad = cfg.rad * scale * (0.35 + rt * 1.45);
-                this._pushHorizontalQuad(true, this._effectTex('shock', 0), [pos[0], pos[1], pos[2] + 0.25], rRad, [cfg.ringCol[0], cfg.ringCol[1], cfg.ringCol[2], (1 - rt) * 0.75], spin);
+                const rRad = cfg.rad * (ex[5] || 1.0) * (0.35 + rt * 1.45);
+                this._pushHorizontalQuad(true, this._effectTex('shock', 0), [ground[0], ground[1], ground[2] + 0.25], rRad, [cfg.ringCol[0], cfg.ringCol[1], cfg.ringCol[2], (1 - rt) * 0.75], spin);
               }
               // 4. Hot white-gold flash core at detonation start
               if (t < 0.28) {
