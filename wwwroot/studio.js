@@ -356,6 +356,10 @@ function barEvents(item) {
   item._bar = { who, own, list };
   return list;
 }
+// Where a recording that spans several maps loads the next one: each mission after the first.
+const mapChanges = item => (item?.info?.missions || []).slice(1)
+  .map(m => ({ ms: m.ms, kind: 'Map', text: m.name + (m.type ? ' (' + m.type + ')' : '') }));
+const MAP_COLOR = '#ff00ff';
 const TEAM_COLORS = ['#ff5638', '#38e0ff', '#c47cff', '#ffd23a', '#7cff8a', '#ff7cc8', '#b0b0b0', '#ffffff'];
 const BAR_INSET = 8; // the range thumb's half width: event x matches the playhead at both ends
 function barX(ms, dur, w) { return BAR_INSET + (ms / dur) * (w - 2 * BAR_INSET); }
@@ -415,6 +419,8 @@ function drawTimelineTicks(item) {
     // Captures carry a white cap at the top, round wins a white foot at the bottom.
     g.fillStyle = '#fff'; g.fillRect(x - 1, m.kind === 'Round' ? h - 2 : 0, 3, 2);
   }
+  g.fillStyle = MAP_COLOR; // map changes on top of everything
+  for (const m of mapChanges(item)) g.fillRect(Math.round(barX(m.ms, dur, w)) - 1, 0, 3, h);
 }
 // Hover text over a timeline: the time under the pointer and the nearest bar event, as in OpenTribes.
 function timelineHover(range) {
@@ -425,11 +431,11 @@ function timelineHover(range) {
     if (!demo || !demo.duration) { tip.hidden = true; return; }
     const r = range.getBoundingClientRect(), dur = demo.duration;
     const ms = Math.max(0, Math.min(1, (e.clientX - r.left - BAR_INSET) / (r.width - 2 * BAR_INSET))) * dur;
-    // Captures win within 3 px: their line is drawn over the ticks.
+    // Captures win within 3 px, map changes within 6 (a cap often ends the map): their lines are drawn over the ticks.
     const capBias = 3 * dur / (r.width - 2 * BAR_INSET);
     let best = null, bestD = Math.max(1500, dur * 0.015);
-    for (const m of barEvents(demo)) {
-      const d = Math.abs(m.ms - ms) - (m.kind === 'Capture' || m.kind === 'Round' ? capBias : 0);
+    for (const m of mapChanges(demo).concat(barEvents(demo))) {
+      const d = Math.abs(m.ms - ms) - (m.kind === 'Map' ? 2 * capBias : m.kind === 'Capture' || m.kind === 'Round' ? capBias : 0);
       if (d <= bestD) { best = m; bestD = d; }
     }
     tip.textContent = clock(ms / 1000) + (best ? ' | ' + eventTag(demo, best) + ': ' + best.text : '');
