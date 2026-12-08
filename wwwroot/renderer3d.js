@@ -1646,7 +1646,11 @@
         }
         else if (ctrl.targetGhost >= 0) focus = players.find(p => p.ghost === ctrl.targetGhost) || null;
       }
-      if (!focus && !focusVeh && !explicitFocus && players.length) focus = players.find(p => !p.dead) || players[0];
+      if (!focus && !focusVeh && !explicitFocus && players.length) {
+        // Recorder observing, dead or not spawned yet: their own player if it is in the scene, then anyone.
+        const rec = (demo?.info?.recorder || '').trim().toLowerCase();
+        focus = (rec && players.find(p => (p.name || '').trim().toLowerCase() === rec)) || players.find(p => !p.dead) || players[0];
+      }
 
       let cam = null;
       if (mode === 'free') {
