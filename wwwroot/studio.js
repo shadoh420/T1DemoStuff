@@ -242,6 +242,7 @@ function select(item) {
   ].filter(Boolean).join(' · ');
   el('details').title = info.host ? 'Server: ' + info.host : '';
   el('statsPage').disabled = !info.statsHtml;
+  el('cutMaps').hidden = (info.missions || []).length < 2;
   for (const id of ['time', 'play', 'back', 'forward', 'native', 'attach', 'capture', 'markIn', 'markOut', 'keep', 'camMode', 'focusPlayer', 'fov', 'resetCam']) el(id).disabled = false;
   el('time').max = item.duration / 1000; el('from').value = item.start; el('to').value = item.end;
   el('offset').value = item.offset;
@@ -778,6 +779,32 @@ el('native').onclick = async () => {
     await post('native?at=' + at, demo.file);
     say(at > 0 ? 'Tribes is advancing to ' + clock(at) + '.' : 'Native playback started. Close Tribes when you finish.');
   } catch (e) { say(e.message, true); }
+};
+
+// One .rec per map: <recording>-<n>-<map>.rec. A file covers the missions that start inside it; it takes the first one's name.
+el('cutMaps').onclick = async () => {
+  const item = demo, missions = item.info?.missions || [];
+  el('cutMaps').disabled = true;
+  say('Cutting ' + item.file.name + ' by map…');
+  try {
+    const buf = await StudioBackend.cutByMap(item.file, missions.map(m => m.ms));
+    const dv = new DataView(buf), maps = [];
+    for (let at = 4, n = dv.getUint32(0, true); maps.length < n; ) {
+      const length = dv.getUint32(at + 4, true);
+      maps.push({ start: dv.getUint32(at, true), bytes: new Uint8Array(buf, at + 8, length) });
+      at += 8 + length;
+    }
+    const base = item.file.name.replace(/\.rec$/i, '');
+    for (let i = 0; i < maps.length; i++) {
+      const end = maps[i + 1]?.start ?? Infinity;
+      const m = missions.find(m => m.ms >= maps[i].start && m.ms < end) || missions.filter(m => m.ms <= maps[i].start).pop();
+      const name = (m?.name || 'map').replace(/[^\w.-]+/g, '_');
+      download(new Blob([maps[i].bytes], { type: 'application/octet-stream' }), `${base}-${i + 1}-${name}.rec`);
+      await new Promise(r => setTimeout(r, 300)); // one download at a time, so the browser keeps them all
+    }
+    say('Downloaded ' + maps.length + ' recordings, one per map.');
+  } catch (e) { say(e.message, true); }
+  finally { el('cutMaps').disabled = false; }
 };
 
 function download(blob, name) {

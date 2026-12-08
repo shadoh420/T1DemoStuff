@@ -6,12 +6,12 @@
   <title>T1 Demo Studio</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="studio.css?v=5">
-  <script defer src="backend.js?v=3"></script>
+  <script defer src="backend.js?v=4"></script>
   <script defer src="heatmap2d.js?v=3"></script>
   <script defer src="renderer3d.js?v=13"></script>
   <script defer src="audio.js?v=4"></script>
   <script defer src="webexport.js?v=3"></script>
-  <script defer src="studio.js?v=12"></script>
+  <script defer src="studio.js?v=13"></script>
 </head>
 <body>
   <header>
@@ -53,6 +53,7 @@
         </div>
         <div class="strip compact">
           <button id="statsPage" disabled title="Server, missions, players and a stat sheet for this recording">Stats</button>
+          <button id="cutMaps" hidden title="Download one recording per map, each playable in Tribes">Cut by map</button>
           <span id="view">3D Replay</span>
           <button id="toggleSource" hidden>Show 3D view</button>
           <button id="native" class="desktop-only" disabled>Play in Tribes</button>

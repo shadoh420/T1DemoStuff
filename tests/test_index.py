@@ -769,6 +769,77 @@ class IndexTest(unittest.TestCase):
         self.assertEqual([(p["Kind"], p["Text"]) for p in facts["Prints"]],
                          [("cp", "<jc><f1>Ada\n\nFlag bonus:  **** Daunting Grab ****"), ("bp", "<jc>Your score: 3 points")])
 
+    def test_cut_by_map(self):
+        # Map2's file needs the connect-time events without Bea (left), ghost 1 (survives the reset, updated after
+        # the new ghost-always phase), and the event sequence renumbered past the dropped events: kept TeamAdd 0,
+        # PlayerAdd Ada 1, DataBlock 3 become 0, 1, 2, so MissionReset 6 becomes 3 and PlayerSay 8 becomes 5.
+        def ordered(w, seq, tag):
+            w.flag(True); w.flag(True); w.flag(False); w.flag(True); w.u(seq, 7); w.u(tag - 1024, 7)
+
+        def player_add(w, seq, slot, name):
+            ordered(w, seq, 1099); w.u(2048 + slot, 32); w.flag(False)
+            w.string(name); w.string("base"); w.string("female1"); w.u(0, 1); w.u(0, 32); w.flag(True); w.u(0, 3)
+
+        def explosion(w, index, create, always=False):  # Explosion (535): GameBase base=false
+            w.flag(True); w.u(index, 3); w.flag(False)
+            if create:
+                if always: w.u(0, 32)
+                w.u(535, 10)
+            w.flag(False)
+
+        packets = []
+        w = BitWriter(); w.u(0, 2); w.flag(True)
+        ordered(w, 0, 1103); w.u(0, 32); w.u(0, 32); w.string("Red"); w.string("base")  # TeamAdd
+        player_add(w, 1, 0, "Ada"); player_add(w, 2, 1, "Bea")
+        ordered(w, 3, 1112); w.u(30, 6); w.u(0, 8); w.u(255, 8)  # DataBlock: the last group's marker ends the connect phase
+        w.flag(False); w.flag(False)
+        w.flag(True); w.flag(False); w.u(0, 3); explosion(w, 1, True); explosion(w, 2, True); w.flag(False)
+        packets.append((100, w.to_bytes()))
+        w = BitWriter(); w.u(0, 2); w.flag(True)
+        ordered(w, 4, 1032); w.u(2, 5); w.string("MInfo"); w.string("Map1")
+        ordered(w, 5, 1100); w.u(1, 7)  # PlayerRemove Bea
+        w.flag(False); w.flag(False); w.flag(False)
+        packets.append((500, w.to_bytes()))
+        w = BitWriter(); w.u(0, 2); w.flag(True)
+        ordered(w, 6, 1104)  # MissionReset
+        w.flag(False); w.flag(False)
+        w.flag(True); w.flag(False); w.u(0, 3); w.flag(True); w.u(2, 3); w.flag(True); w.flag(False)  # delete ghost 2
+        packets.append((1000, w.to_bytes()))
+        w = BitWriter(); w.u(0, 2); w.flag(True)
+        ordered(w, 7, 1032); w.u(2, 5); w.string("MInfo"); w.string("Map2")
+        w.flag(False); w.flag(False)
+        w.flag(True); w.flag(True); w.u(0, 3); explosion(w, 3, True, always=True); w.flag(False); w.flag(True)  # ghost-always done
+        packets.append((1100, w.to_bytes()))
+        w = BitWriter(); w.u(0, 2); w.flag(True)
+        ordered(w, 8, 1107); w.u(0, 12); w.u(0, 5); w.string("Ada blasts nobody.")
+        w.flag(False); w.flag(False)
+        w.flag(True); w.flag(False); w.u(0, 3); explosion(w, 1, False); w.flag(False)
+        packets.append((1500, w.to_bytes()))
+        recording = bytearray(8)
+        for ms, pkt in packets:
+            recording.extend(struct.pack("<IBH", ms, 255, len(pkt)) + pkt)
+        recording.extend(struct.pack("<I", 0xffffffff))
+
+        project = Path(__file__).resolve().parents[1]
+        exe = ["dotnet", str(project / "bin/Release/net8.0/T1DemoStudio.dll")]
+        with tempfile.TemporaryDirectory() as folder:
+            rec = Path(folder) / "two.rec"
+            rec.write_bytes(recording)
+            starts = subprocess.check_output(exe + ["--cut", str(rec), folder], text=True).split()[0::2]
+            self.assertEqual(starts, ["0", "1000"])
+            first, second = (Path(folder) / "two-1.rec").read_bytes(), (Path(folder) / "two-2.rec").read_bytes()
+            trace = subprocess.check_output(exe + ["--trace", str(Path(folder) / "two-2.rec"), "0", "99"], text=True)
+        self.assertEqual(first, recording[:8 + 2 * 7 + len(packets[0][1]) + len(packets[1][1])] + struct.pack("<I", 0xffffffff))
+        self.assertIn("ALL OK", trace)
+        self.assertIn("EV MissionReset seq=3", trace)  # TeamAdd 0, PlayerAdd Ada 1, MInfo Map1 2
+        self.assertIn("EV PlayerSay seq=5", trace)
+        result = run_index(second)
+        self.assertIsNone(result["Warning"])
+        self.assertEqual(result["Decoded"], result["Packets"])
+        self.assertEqual([p["Name"] for p in result["Info"]["Players"]], ["Ada"])
+        self.assertEqual([m["Name"] for m in result["Info"]["Missions"]], ["Map2"])
+        self.assertEqual([m["Ms"] for m in result["Marks"] if m["Text"] == "Ada blasts nobody."], [500])
+
 
 if __name__ == "__main__":
     unittest.main()

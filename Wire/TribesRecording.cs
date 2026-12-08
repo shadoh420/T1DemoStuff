@@ -17,6 +17,9 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
         public int Actions;
         public bool Truncated;
         public readonly List<(int Offset, int Length)> Damage = new List<(int, int)>();
+        // Every record read whole, in file order (no terminator), and where the first one could start.
+        public readonly List<(int Offset, int End)> Records = new List<(int, int)>();
+        public int HeaderLength;
 
         // 1.50 ("Modern Client") recordings: a block after major/minor, as the Modern Client writes it:
         // BYTE revision, BYTE schema, UInt32 negotiated capabilities, BYTE tick ms, BYTE snapshot ms.
@@ -68,6 +71,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                     if (rec.VersionMajor == 1 && rec.VersionMinor == 50) rec.ReadModernHeader(s);
                 }
                 rec.StreamId = stream;
+                rec.HeaderLength = (int)s.BaseStream.Position;
                 long lastTime = -1; // no record yet: any start time is plausible
                 for (;;)
                 {
@@ -125,6 +129,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                         else { rec.Damage.Add((offset, bytes.Length - offset)); break; }
                     }
                     else { rec.Damage.Add((offset, bytes.Length - offset)); break; }
+                    rec.Records.Add((offset, (int)s.BaseStream.Position));
                 }
             }
             catch (EndOfStreamException)

@@ -267,12 +267,27 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             counts[key] = n + 1;
         }
 
+        // Where the parts of the next packet sit, for rewriting it (RecordingCut). Filled only when set.
+        public sealed class PacketLayout
+        {
+            public struct EventSpan { public int Header, Body, End, Tag, Seq, SeqAt; public bool Ordered; }
+            public struct GhostSpan { public int Start, End; public bool Create; public TribesGhost Ghost; }
+            public int EventsFlag, Control, Ack = -1, Ghosts, End, IdBits, DoneFlag = -1;
+            public bool GhostAlways;
+            public readonly List<EventSpan> Events = new List<EventSpan>();
+            public readonly List<GhostSpan> GhostList = new List<GhostSpan>();
+        }
+        public PacketLayout Layout;
+
         public void ReadPacket(byte[] data, int offset = 0, int length = -1)
         {
             var r = new TribesBitReader(data, offset, length);
             ReadPacketEvents(r, false);
+            if (Layout != null) Layout.Control = r.Position;
             if (r.Flag()) ReadControl(r);
+            if (Layout != null) Layout.Ghosts = r.Position;
             if (r.Flag()) ReadGhosts(r);
+            if (Layout != null) Layout.End = r.Position;
             if (r.Remaining >= 8) throw new TribesDecodeException($"{r.Remaining} bits left after the last stream client", r.Position);
             Packets++;
         }
@@ -284,14 +299,18 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
         {
             if (r.Flag()) { UpdateDelay = r.Int(10); PacketSize = r.Int(10); }
             if (r.Flag()) { MaxUpdateDelay = r.Int(10); MaxPacketSize = r.Int(10); }
+            if (Layout != null) Layout.EventsFlag = r.Position;
             if (!r.Flag()) return;
             int prevSeq = -4;
             while (r.Flag())
             {
+                int header = r.Position, seqAt = -1;
+                bool ordered = false;
                 if (r.Flag())
                 {
-                    if (r.Flag()) prevSeq = (prevSeq + 1) & 0x7f;
-                    else prevSeq = r.Flag() ? r.Int(7) : -2;
+                    if (r.Flag()) { prevSeq = (prevSeq + 1) & 0x7f; ordered = true; }
+                    else if (r.Flag()) { seqAt = r.Position; prevSeq = r.Int(7); ordered = true; }
+                    else prevSeq = -2;
                 }
                 int at = r.Position;
                 int tag = r.Int(7) + 1024;
@@ -299,6 +318,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                 if (!events.TryGetValue(tag, out var ev)) throw new TribesDecodeException("unknown event class " + tag, at);
                 Trace?.Invoke($"EV {ev.Name} seq={prevSeq} @{at}");
                 ev.Read(r);
+                Layout?.Events.Add(new PacketLayout.EventSpan { Header = header, Body = at, End = r.Position, Tag = tag, Seq = prevSeq, SeqAt = seqAt, Ordered = ordered });
                 Count(EventCounts, ev.Name);
             }
         }
@@ -308,17 +328,21 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             bool ghostAlways = r.Flag();
             int idBits = r.Int(3) + 3;
             Trace?.Invoke($"GHOSTS always={ghostAlways} idBits={idBits} @{r.Position}");
+            if (Layout != null) { Layout.GhostAlways = ghostAlways; Layout.IdBits = idBits; }
             while (r.Flag())
             {
+                int entry = r.Position;
                 int index = r.Int(idBits);
                 if (r.Flag())
                 {
                     if (Ghosts[index] == null) throw new TribesDecodeException("delete of unknown ghost " + index, r.Position);
+                    Layout?.GhostList.Add(new PacketLayout.GhostSpan { Start = entry, End = r.Position, Ghost = Ghosts[index] });
                     Ghosts[index] = null;
                     continue;
                 }
                 var g = Ghosts[index];
-                if (g == null)
+                bool create = g == null;
+                if (create)
                 {
                     if (ghostAlways) r.UInt(32);
                     int at = r.Position;
@@ -337,8 +361,10 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                 }
                 Trace?.Invoke($"GH {index} {g.Class} @{start} bits={r.Position - start}{f}");
                 g.Updates++;
+                Layout?.GhostList.Add(new PacketLayout.GhostSpan { Start = entry, End = r.Position, Create = create, Ghost = g });
                 Count(GhostCounts, g.Class);
             }
+            if (ghostAlways && Layout != null) Layout.DoneFlag = r.Position;
             if (ghostAlways && r.Flag()) GhostAlwaysDone = true;
         }
 
@@ -347,6 +373,7 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
             if (VersionMinor >= 2) r.UInt(27);
             GuiMode = r.Int(3);
             ScoresVisible = r.Flag();
+            if (Layout != null) Layout.Ack = r.Position;
             LastMoveAck = (int)r.UInt(32);
             Trace?.Invoke($"PSC mode={GuiMode} ack={LastMoveAck} @{r.Position}");
             if (!r.Flag()) { ControlGhost = -1; return; }
