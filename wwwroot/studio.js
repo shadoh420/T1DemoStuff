@@ -567,6 +567,11 @@ if (el('showNames')) {
 }
 el('showTrails').onchange = () => { renderer3d.showTrails = el('showTrails').checked; renderCurrentView(); };
 el('showProjectiles').onchange = () => { renderer3d.showProjectiles = el('showProjectiles').checked; renderCurrentView(); };
+// Kill popup: the bar's followed player (Focus pick, else the recorder) and their kills.
+el('showKills').onchange = () => {
+  renderer3d.killPopups = el('showKills').checked ? d => (barEvents(d), d._bar.own.filter(m => m.kind === 'Kill')) : null;
+  renderCurrentView();
+};
 
 // Customizable Tribes 1 HUD layout (drag & drop + per-panel hide, saved in localStorage)
 function saveHudLayout() {

@@ -892,6 +892,7 @@
       this.hudLayout = {}; // id -> { dx, dy, hidden }
       this._hudHandles = [];
       this.onHudLayoutChanged = null;
+      this.killPopups = null; // demo -> the followed player's Kill marks, or null when the popup is off
       this.showTrails = false; // clean authentic game look by default; toggleable in toolbar
       this.showStatics = true;
       this.showProjectiles = true;
@@ -2526,6 +2527,37 @@
             }
           }
         }, rows.length > 0);
+      }
+
+      // 5. Kill popup for frag movies: T1 itself only puts kills in chat (or a mod's centre/bottom print), so the
+      // followed player's last kills (up to 3 within 3 s) show under the reticle, fading over the last half second.
+      {
+        const kills = this.killPopups ? this.killPopups(demo) : null;
+        const rows = [];
+        if (kills) {
+          for (let i = kills.length - 1; i >= 0 && rows.length < 3; i--) {
+            const age = ms - kills[i].ms;
+            if (age < 0) continue;
+            if (age > 3000) break;
+            rows.push({ text: 'You killed ' + stripWaveTag(kills[i].who?.[1] || kills[i].text), alpha: Math.min(1, (3000 - age) / 500) });
+          }
+        }
+        if (kills || editMode) {
+          const f = 'if_w_10b.pft', lh = (this._hudFonts.get(f) || {}).height || 13;
+          const kw = Math.max(160, ...rows.map(r => this._pftMeasure(f, r.text) + 20)), kh = 3 * lh + 8;
+          const kx = Math.round((W - kw) / 2), ky = Math.round(H * 0.62);
+          hudBox('kills', 'Kill popup', kx, ky, kw, kh, () => {
+            const base = hctx.globalAlpha;
+            for (let i = 0; i < rows.length; i++) {
+              const y = ky + kh - 4 - (i + 1) * lh, tw = this._pftMeasure(f, rows[i].text);
+              hctx.globalAlpha = base * rows[i].alpha;
+              hctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+              hctx.fillRect(Math.round((W - tw) / 2) - 6, y - 2, tw + 12, lh + 4);
+              pft(f, rows[i].text, Math.round((W - tw) / 2), y, '#ffffff');
+            }
+            hctx.globalAlpha = base;
+          }, rows.length > 0);
+        }
       }
       if (editMode && cam.firstPerson) {
         // Expose center reticle as a hideable/movable handle in Edit HUD mode too
