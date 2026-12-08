@@ -155,8 +155,10 @@ namespace ArenaPrototype.MapCompatibility.Tribes.Wire
                 byte[] src = rec.Packets[i].Data;
                 var events = prefix[i].FindAll(it => !it.Drop);
                 var ghosts = L.GhostList.FindAll(g => kept.Contains(g.Ghost));
-                bool done = L.DoneFlag >= 0 && Bit(src, L.DoneFlag);
-                if (events.Count == 0 && ghosts.Count == 0 && !done) continue;
+                // No ghost-always done here: the client would finish loading a mission whose world was left out.
+                // The mission's own one comes after its reset.
+                bool done = false;
+                if (events.Count == 0 && ghosts.Count == 0) continue;
 
                 var b = new TribesBitWriter();
                 Copy(b, src, 0, L.EventsFlag); // rate updates
