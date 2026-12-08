@@ -14,7 +14,7 @@
 
   function ensureWorker() {
     if (worker) return worker;
-    const url = new URL('wasm-worker.js?v=3', document.baseURI);
+    const url = new URL('wasm-worker.js?v=4', document.baseURI);
     worker = new Worker(url, { type: 'module' });
     worker.onmessage = ev => {
       const msg = ev.data || {};
@@ -121,6 +121,18 @@
       const buf = await file.arrayBuffer();
       const json = await callWorker('indexRecording', { name: file.name, buffer: buf }, [buf], onProgress);
       return JSON.parse(json);
+    },
+
+    // One standalone recording per listed mission, packed: u32 count, then u32 start ms, u32 length, bytes.
+    async cutByMap(file, missionMs) {
+      if (!initialized) await this.init();
+      if (!isWeb) {
+        const r = await fetch('/api/cut?missions=' + missionMs.join(','), { method: 'POST', headers: { 'X-Studio-Key': apiKey }, body: file });
+        if (!r.ok) throw Error((await r.text()) || r.statusText);
+        return r.arrayBuffer();
+      }
+      const buf = await file.arrayBuffer();
+      return callWorker('cutByMap', { buffer: buf, missions: missionMs }, [buf]);
     },
 
     async ensureSession(volumes, palette, ted, onProgress) {

@@ -341,6 +341,13 @@ self.addEventListener('message', async ev => {
       return;
     }
 
+    if (op === 'cutByMap') {
+      const api = await bootWasm(id);
+      const buf = api.CutByMap(new Uint8Array(msg.buffer), msg.missions || []).slice().buffer;
+      self.postMessage({ id, ok: true, value: buf }, [buf]);
+      return;
+    }
+
     if (op === 'ensureSession') {
       const api = await bootWasm(id);
       await loadManifest();
