@@ -567,12 +567,12 @@ if (el('showNames')) {
 }
 el('showTrails').onchange = () => { renderer3d.showTrails = el('showTrails').checked; renderCurrentView(); };
 el('showProjectiles').onchange = () => { renderer3d.showProjectiles = el('showProjectiles').checked; renderCurrentView(); };
-// Kill popup: a server bottom print for each kill of the bar's followed player (Focus pick, else the recorder), in the
-// wording of the KillPop client module: remoteBP(2048, "<JC><F2>You <F1>killed <F2>name", 3). Name tags are dropped.
+// Kill popup: a server centre print for each kill of the bar's followed player (Focus pick, else the recorder), in the
+// wording of the KillPop client module, sent centred: remoteCP(2048, "<JC><F2>You <F1>killed <F2>name", 3). Name tags are dropped.
 function killPrints(item) {
   barEvents(item);
   return item._bar.prints ??= item._bar.own.filter(m => m.kind === 'Kill')
-    .map(m => ({ ms: m.ms, kind: 'BP', timeout: 3, text: '<JC><F2>You <F1>killed <F2>' + (m.who?.[1] || '').replace(/[<>]/g, '') }));
+    .map(m => ({ ms: m.ms, kind: 'CP', timeout: 3, text: '<JC><F2>You <F1>killed <F2>' + (m.who?.[1] || '').replace(/[<>]/g, '') }));
 }
 el('showKills').onchange = () => {
   renderer3d.prints = el('showKills').checked ? killPrints : null;

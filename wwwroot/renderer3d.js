@@ -2529,7 +2529,7 @@
         }, rows.length > 0);
       }
 
-      // 5. Server prints (the kill popup's remoteBP), drawn as FearGuiCenterPrint: one buffer, a newer print replaces
+      // 5. Server prints (the kill popup's remoteCP), drawn as FearGuiCenterPrint: one buffer, a newer print replaces
       // the last and a print clears after its timeout; W - 70 wide at x 35, text + 8 high, 35 from the bottom (BP),
       // centred (CP) or 35 from the top (TP); half shade, a bracket each side, text at +2,+2 in fonts F0-F2.
       {
@@ -2555,7 +2555,7 @@
           }
           for (const l of lines) l.h = Math.max(fh(0), ...l.runs.map(r => fh(r.f)));
           const bw = W - 2 * off, bh = (cur ? lines.reduce((s, l) => s + l.h, 0) : 2 * fh(0)) + 8;
-          const pos = !cur || cur.kind === 'BP' ? 1 : cur.kind === 'CP' ? 0 : 2;
+          const pos = !cur || cur.kind === 'CP' ? 0 : cur.kind === 'BP' ? 1 : 2;
           const bx = off, by = pos === 1 ? H - bh - off : pos === 0 ? (H - bh) >> 1 : off;
           hudBox('kills', 'Prints', bx, by, bw, bh, () => {
             hctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
