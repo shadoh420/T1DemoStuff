@@ -892,7 +892,7 @@
       this.hudLayout = {}; // id -> { dx, dy, hidden }
       this._hudHandles = [];
       this.onHudLayoutChanged = null;
-      this.killPopups = null; // demo -> the followed player's Kill marks, or null when the popup is off
+      this.prints = null; // demo -> server prints to draw [{ ms, kind, text, timeout }] in time order, or null
       this.showTrails = false; // clean authentic game look by default; toggleable in toolbar
       this.showStatics = true;
       this.showProjectiles = true;
@@ -2529,34 +2529,47 @@
         }, rows.length > 0);
       }
 
-      // 5. Kill popup for frag movies: T1 itself only puts kills in chat (or a mod's centre/bottom print), so the
-      // followed player's last kills (up to 3 within 3 s) show under the reticle, fading over the last half second.
+      // 5. Server prints (the kill popup's remoteBP), drawn as FearGuiCenterPrint: one buffer, a newer print replaces
+      // the last and a print clears after its timeout; W - 70 wide at x 35, text + 8 high, 35 from the bottom (BP),
+      // centred (CP) or 35 from the top (TP); half shade, a bracket each side, text at +2,+2 in fonts F0-F2.
       {
-        const kills = this.killPopups ? this.killPopups(demo) : null;
-        const rows = [];
-        if (kills) {
-          for (let i = kills.length - 1; i >= 0 && rows.length < 3; i--) {
-            const age = ms - kills[i].ms;
-            if (age < 0) continue;
-            if (age > 3000) break;
-            rows.push({ text: 'You killed ' + stripWaveTag(kills[i].who?.[1] || kills[i].text), alpha: Math.min(1, (3000 - age) / 500) });
+        const prints = this.prints ? this.prints(demo) : null;
+        let cur = null;
+        if (prints) for (const p of prints) { if (p.ms > ms) break; cur = p; }
+        if (cur && ms >= cur.ms + cur.timeout * 1000) cur = null;
+        if (prints || editMode) {
+          const lowRes = W < 512 || H < 384, off = lowRes ? 15 : 35;
+          const fonts = lowRes ? ['sf_orange_6.pft', 'sf_yellow_6.pft', 'sf_white_6.pft'] : ['sf_orange214_10.pft', 'sf_orange255_10.pft', 'sf_white_9b.pft'];
+          const css = ['#d68a2a', '#ff9c00', '#ffffff'];
+          const fh = f => (this._hudFonts.get(fonts[f]) || {}).height || 12;
+          // TextFormat tags: <f0>-<f2> font, <jl>/<jc>/<jr> justify, \n a new line; other tags are not drawn.
+          // ponytail: no word wrap (TextFormat wraps at the box width); add it if long prints get drawn here.
+          const lines = [{ j: 'l', runs: [] }];
+          let font = 0, just = 'l';
+          for (const tok of (cur ? cur.text : '').split(/(<[^>]*>|\n)/)) {
+            if (!tok) continue;
+            if (tok === '\n') { lines.push({ j: just, runs: [] }); continue; }
+            const tag = /^<(f[0-2]|j[lcr])>$/i.exec(tok);
+            if (tag) { const t = tag[1].toLowerCase(); if (t[0] === 'f') font = +t[1]; else lines[lines.length - 1].j = just = t[1]; continue; }
+            if (tok[0] !== '<') lines[lines.length - 1].runs.push({ f: font, text: tok });
           }
-        }
-        if (kills || editMode) {
-          const f = 'if_w_10b.pft', lh = (this._hudFonts.get(f) || {}).height || 13;
-          const kw = Math.max(160, ...rows.map(r => this._pftMeasure(f, r.text) + 20)), kh = 3 * lh + 8;
-          const kx = Math.round((W - kw) / 2), ky = Math.round(H * 0.62);
-          hudBox('kills', 'Kill popup', kx, ky, kw, kh, () => {
-            const base = hctx.globalAlpha;
-            for (let i = 0; i < rows.length; i++) {
-              const y = ky + kh - 4 - (i + 1) * lh, tw = this._pftMeasure(f, rows[i].text);
-              hctx.globalAlpha = base * rows[i].alpha;
-              hctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
-              hctx.fillRect(Math.round((W - tw) / 2) - 6, y - 2, tw + 12, lh + 4);
-              pft(f, rows[i].text, Math.round((W - tw) / 2), y, '#ffffff');
+          for (const l of lines) l.h = Math.max(fh(0), ...l.runs.map(r => fh(r.f)));
+          const bw = W - 2 * off, bh = (cur ? lines.reduce((s, l) => s + l.h, 0) : 2 * fh(0)) + 8;
+          const pos = !cur || cur.kind === 'BP' ? 1 : cur.kind === 'CP' ? 0 : 2;
+          const bx = off, by = pos === 1 ? H - bh - off : pos === 0 ? (H - bh) >> 1 : off;
+          hudBox('kills', 'Prints', bx, by, bw, bh, () => {
+            hctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+            hctx.fillRect(bx, by, bw, bh);
+            this._hudBracket(hctx, bx, by, 4, by + bh - 1);
+            this._hudBracket(hctx, bx + bw - 1, by, -4, by + bh - 1);
+            let y = by + 2;
+            for (const l of lines) {
+              const lw = l.runs.reduce((s, r) => s + this._pftMeasure(fonts[r.f], r.text), 0), room = bw - 4;
+              let x = bx + 2 + (l.j === 'c' ? (room - lw) >> 1 : l.j === 'r' ? room - lw : 0);
+              for (const r of l.runs) { pft(fonts[r.f], r.text, x, y + l.h - fh(r.f), css[r.f]); x += this._pftMeasure(fonts[r.f], r.text); }
+              y += l.h;
             }
-            hctx.globalAlpha = base;
-          }, rows.length > 0);
+          }, !!cur);
         }
       }
       if (editMode && cam.firstPerson) {

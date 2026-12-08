@@ -38,8 +38,8 @@ function scheduleRender() {
 function clock(t) {
   return Math.floor(t / 60) + ':' + (t % 60).toFixed(1).padStart(4, '0');
 }
-async function post(path, body) {
-  const r = await fetch('/api/' + path, { method: 'POST', headers: { 'X-Studio-Key': key }, body });
+async function post(path, body, headers = {}) {
+  const r = await fetch('/api/' + path, { method: 'POST', headers: { 'X-Studio-Key': key, ...headers }, body });
   if (!r.ok) throw Error((await r.text()) || r.statusText);
   return r;
 }
@@ -567,9 +567,15 @@ if (el('showNames')) {
 }
 el('showTrails').onchange = () => { renderer3d.showTrails = el('showTrails').checked; renderCurrentView(); };
 el('showProjectiles').onchange = () => { renderer3d.showProjectiles = el('showProjectiles').checked; renderCurrentView(); };
-// Kill popup: the bar's followed player (Focus pick, else the recorder) and their kills.
+// Kill popup: a server bottom print for each kill of the bar's followed player (Focus pick, else the recorder), in the
+// wording of the KillPop client module: remoteBP(2048, "<JC><F2>You <F1>killed <F2>name", 3). Name tags are dropped.
+function killPrints(item) {
+  barEvents(item);
+  return item._bar.prints ??= item._bar.own.filter(m => m.kind === 'Kill')
+    .map(m => ({ ms: m.ms, kind: 'BP', timeout: 3, text: '<JC><F2>You <F1>killed <F2>' + (m.who?.[1] || '').replace(/[<>]/g, '') }));
+}
 el('showKills').onchange = () => {
-  renderer3d.killPopups = el('showKills').checked ? d => (barEvents(d), d._bar.own.filter(m => m.kind === 'Kill')) : null;
+  renderer3d.prints = el('showKills').checked ? killPrints : null;
   renderCurrentView();
 };
 
@@ -781,7 +787,9 @@ el('media').onchange = e => { if (e.target.files[0]) attach(e.target.files[0], d
 el('native').onclick = async () => {
   try {
     const at = position;
-    await post('native?at=' + at, demo.file);
+    // With the kill popup on, Tribes gets the same prints in the recording it plays.
+    const prints = el('showKills').checked ? killPrints(demo).map(p => [p.ms, p.kind, p.text, p.timeout]) : [];
+    await post('native?at=' + at, demo.file, prints.length ? { 'X-Prints': encodeURIComponent(JSON.stringify(prints)) } : {});
     say(at > 0 ? 'Tribes is advancing to ' + clock(at) + '.' : 'Native playback started. Close Tribes when you finish.');
   } catch (e) { say(e.message, true); }
 };

@@ -31,6 +31,11 @@ if (args.Length == 3 && args[0] == "--cut")
     }
     return;
 }
+if (args.Length == 4 && args[0] == "--prints")
+{
+    File.WriteAllBytes(args[3], ArenaPrototype.MapCompatibility.Tribes.Wire.TribesRecordingPrints.Insert(File.ReadAllBytes(args[1]), ParsePrints(File.ReadAllText(args[2]))));
+    return;
+}
 if (args.Length == 3 && args[0] == "--stats")
 {
     File.WriteAllText(args[2], DemoIndex.Read(File.ReadAllBytes(args[1])).Info.StatsHtml);
@@ -141,6 +146,10 @@ app.MapPost("/api/native",async (HttpRequest req) => {
     double time = 0;
     if (at != null && (!double.TryParse(at, NumberStyles.Float, CultureInfo.InvariantCulture, out time) || !double.IsFinite(time) || time < 0))
         throw new InvalidDataException("Invalid playback time.");
+    // X-Prints: URI-encoded JSON [[ms, "BP", text, timeout], ...], played as server prints (the kill popup).
+    string prints = req.Headers["X-Prints"];
+    if (!string.IsNullOrEmpty(prints))
+        bytes = ArenaPrototype.MapCompatibility.Tribes.Wire.TribesRecordingPrints.Insert(bytes, ParsePrints(Uri.UnescapeDataString(prints)));
     NativePlayback.Start(game, bytes, time);
     return Results.Ok();
 });
@@ -413,6 +422,11 @@ static async Task ValidateOutputAsync(string ffprobePath, string outputPath, Can
     if (!hasVideo || !double.IsFinite(dur) || dur <= 0)
         throw new InvalidDataException("Exported file has no valid video stream.");
 }
+
+static List<(uint, string, string, int)> ParsePrints(string json) =>
+    JsonSerializer.Deserialize<JsonElement[][]>(json).Select(p => p.Length == 4 && p[1].GetString() is "BP" or "CP" or "TP"
+        ? (p[0].GetUInt32(), p[1].GetString(), p[2].GetString(), p[3].GetInt32())
+        : throw new InvalidDataException("Invalid print.")).ToList();
 
 static async Task<byte[]> RecordingBody(HttpRequest req)
 {

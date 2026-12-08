@@ -840,6 +840,31 @@ class IndexTest(unittest.TestCase):
         self.assertEqual([m["Name"] for m in result["Info"]["Missions"]], ["Map2"])
         self.assertEqual([m["Ms"] for m in result["Marks"] if m["Text"] == "Ada blasts nobody."], [500])
 
+    def test_kill_prints(self):
+        # A kill popup print goes in as its own packet before the first later record and reads back as a bottom print;
+        # one after the last record is left out, and every original record is kept unchanged.
+        recording = bytearray(8)
+        for ms, args in [(100, ("MInfo", "Map1")), (300, ("KillUpdate", "Bea", "Ada", "Disc"))]:
+            packet = message_packet(args)
+            recording.extend(struct.pack("<IBH", ms, 255, len(packet)) + packet)
+        recording.extend(struct.pack("<I", 0xffffffff))
+        project = Path(__file__).resolve().parents[1]
+        exe = ["dotnet", str(project / "bin/Release/net8.0/T1DemoStudio.dll")]
+        with tempfile.TemporaryDirectory() as folder:
+            rec, prints, out = Path(folder) / "in.rec", Path(folder) / "prints.json", Path(folder) / "out.rec"
+            rec.write_bytes(recording)
+            prints.write_text(json.dumps([[200, "BP", "<JC><F2>You <F1>killed <F2>Bea", 3], [900, "BP", "late", 3]]))
+            subprocess.check_call(exe + ["--prints", str(rec), str(prints), str(out)])
+            added = out.read_bytes()
+        packet = message_packet(("BP", "<JC><F2>You <F1>killed <F2>Bea", "3"))
+        first = 8 + 7 + len(message_packet(("MInfo", "Map1")))
+        self.assertEqual(added, recording[:first] + struct.pack("<IBH", 200, 255, len(packet)) + packet + recording[first:])
+        result = run_index(added)
+        self.assertIsNone(result["Warning"])
+        self.assertEqual(result["Decoded"], 3)
+        self.assertEqual([(m["Ms"], m["Kind"]) for m in result["Marks"] if m["Kind"] in ("Notice", "Kill")],
+                         [(200, "Notice"), (300, "Kill")])
+
 
 if __name__ == "__main__":
     unittest.main()
