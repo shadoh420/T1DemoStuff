@@ -226,6 +226,7 @@ class IndexTest(unittest.TestCase):
         self.assertEqual([m["Kind"] for m in result["Marks"]], ["Midair", "Midair", "Kill", "Capture"])
         self.assertEqual([m["Ms"] for m in result["Marks"]], [100, 200, 300, 400])
         self.assertIn("Ada → Bea", result["Marks"][2]["Text"])
+        self.assertEqual([m.get("Who") for m in result["Marks"]], [["Ada", "Bea"], ["Bea", "Ada"], ["Ada", "Bea"], None])
 
     def test_team_deathmatch_three_teams(self):
         # dm.cs team play: the 1.11 scoreboard counts and the score line the server echoes every 40 s

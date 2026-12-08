@@ -102,7 +102,7 @@ function importFiles(files) {
       if (count && !recs.length) say(`Loaded ${count} local Tribes archive${count === 1 ? '' : 's'} in browser memory.`);
     }
     if (!recs.length) return;
-    let failed = 0;
+    let failed = 0, opened = false;
     for (let idx = 0; idx < recs.length; idx++) {
       const file = recs[idx];
       el('importStatus').textContent = 'Reading ' + file.name;
@@ -113,7 +113,7 @@ function importFiles(files) {
         });
         const item = { ...data, file, offset: 0, start: 0, end: data.duration / 1000, at: 0 };
         library.push(item);
-        if (!demo) select(item);
+        if (!opened && !recorder) { opened = true; select(item); } // a drop opens its first recording
       } catch (e) { ++failed; say(file.name + ': ' + e.message, true); }
     }
     if (!demo || !renderer3d.assetStats.loading) setLoading(null);
@@ -124,8 +124,8 @@ function importFiles(files) {
 function pause() { playing = false; renderer3d.isPlaying = false; video.pause(); audio.stopAll(); el('play').textContent = 'Play'; el('fsPlay').textContent = 'Play'; renderCurrentView(); }
 
 function populateFocusPlayers(item) {
-  const sel = el('focusPlayer');
-  sel.replaceChildren(new Option('Auto player', '-1'));
+  const sel = el('focusPlayer'), rec = (item?.info?.recorder || '').trim();
+  sel.replaceChildren(new Option(rec ? `Auto (recorder: ${rec})` : 'Auto player', '-1'));
   const teamNames = item?.scene?.teamNames || [];
   const multiTeam = teamNames.length > 1;
   const normTeam = t => (typeof t === 'number' && t >= 0 && t < 8 && (!teamNames.length || t < teamNames.length)) ? t : -1;
@@ -161,7 +161,8 @@ function populateFocusPlayers(item) {
   });
   for (const p of list) {
     const tag = multiTeam && p.team >= 0 && teamNames[p.team] ? ` [${teamTag(teamNames[p.team])}]` : '';
-    sel.add(new Option(p.name + tag, 'name:' + p.name.toLowerCase()));
+    const isRec = rec && p.name.toLowerCase() === rec.toLowerCase();
+    sel.add(new Option(p.name + tag + (isRec ? ' · recorder' : ''), 'name:' + p.name.toLowerCase()));
   }
   if (!list.length) {
     for (const p of unnamed.values()) {
@@ -232,6 +233,7 @@ function select(item) {
   const info = item.info || {}, seen = info.players || [];
   const missions = [...new Set((info.missions || []).map(m => m.name + (m.type ? ' (' + m.type + ')' : '')))];
   el('details').textContent = [
+    info.recorder ? 'Recorded by ' + info.recorder.trim() : '',
     'Server ' + (info.serverVersion || 'version unknown') + (info.mods ? ' · ' + info.mods.trim() : ''),
     missions.join(', '),
     clock(item.duration / 1000),
@@ -246,8 +248,9 @@ function select(item) {
   populateFocusPlayers(item);
   renderer3d.resetCamera(item);
   const has3d = (item.scene?.actors?.length > 0 || item.scene?.controls?.length > 0 || item.scene?.statics?.length > 0);
+  // A recording opens in its recorder's own view.
   if (!has3d && item.route?.length) el('camMode').value = 'route2d';
-  else if (el('camMode').value === 'route2d' && has3d) el('camMode').value = 'recorded';
+  else if (has3d) el('camMode').value = 'recorded';
   if (el('camMode').value !== 'route2d') renderer3d.setMode(el('camMode').value);
   if (item.url) el('exportSource').value = 'video'; else el('exportSource').value = '3d';
   mediaView(); seek(item.at); list(); drawTimelineTicks(item);
@@ -320,14 +323,38 @@ function renderCurrentView() {
   }
 }
 
-// Timeline events after the OpenTribes demo bar rules: every midair and capture; the recording player's
-// own kills and deaths when there are 3 or more of them, otherwise every kill.
+const recorderOf = item => (item.info?.recorder || '').trim().toLowerCase();
+// The player the bar follows: the Focus pick on the open recording, else the recorder.
+function barPlayer(item) {
+  const v = item === demo ? el('focusPlayer').value : '';
+  return v.startsWith('name:') ? v.slice(5) : recorderOf(item);
+}
+// That player's kills, deaths and midairs (they killed, died or landed it), in time order.
+function ownEvents(item, who) {
+  const isRec = who === recorderOf(item), marks = item.marks || [];
+  const named = (m, i) => {
+    if (!m.who) return i === 0 && isRec && m.pov; // an index from before marks named their players
+    const n = (m.who[i] || '').trim().toLowerCase();
+    return n === who || (isRec && n === 'you');
+  };
+  const own = marks.filter(m => (m.kind === 'Kill' || m.kind === 'Death' || m.kind === 'Midair') && named(m, 0));
+  // Only the recorder gets a Death mark for every death; someone else killed by another player has just the kill.
+  const deaths = own.filter(m => m.kind === 'Death');
+  const killedBy = marks.filter(m => (m.kind === 'Kill' || m.kind === 'TeamKill') && named(m, 1) &&
+    !deaths.some(d => Math.abs(d.ms - m.ms) <= 1000)).map(m => ({ ...m, kind: 'Death' }));
+  return own.concat(killedBy).sort((a, b) => a.ms - b.ms);
+}
+// Timeline events: every capture and round, and the followed player's kills, deaths and midairs. A recorder
+// with fewer than 3 of those (an observer) keeps the OpenTribes rule instead: every midair and kill.
 function barEvents(item) {
-  if (item._bar) return item._bar;
-  const marks = item.marks || [];
-  const povCombat = marks.filter(m => m.pov && (m.kind === 'Kill' || m.kind === 'Death')).length >= 3;
-  return item._bar = marks.filter(m => m.kind === 'Midair' || m.kind === 'Capture' || m.kind === 'Round' ||
-    (povCombat ? m.pov && (m.kind === 'Kill' || m.kind === 'Death') : m.kind === 'Kill'));
+  const who = barPlayer(item);
+  if (item._bar?.who === who) return item._bar.list;
+  const marks = item.marks || [], own = ownEvents(item, who), strict = who !== recorderOf(item) || own.length >= 3;
+  const list = strict
+    ? marks.filter(m => m.kind === 'Capture' || m.kind === 'Round').concat(own).sort((a, b) => a.ms - b.ms)
+    : marks.filter(m => m.kind === 'Capture' || m.kind === 'Round' || m.kind === 'Midair' || m.kind === 'Kill');
+  item._bar = { who, own, list };
+  return list;
 }
 const TEAM_COLORS = ['#ff5638', '#38e0ff', '#c47cff', '#ffd23a', '#7cff8a', '#ff7cc8', '#b0b0b0', '#ffffff'];
 const BAR_INSET = 8; // the range thumb's half width: event x matches the playhead at both ends
@@ -353,8 +380,9 @@ function barCounts(item, ms) {
   const anyTeamEvent = barEvents(item).some(m => m.kind === 'Capture' || m.kind === 'Round');
   const dm = /^DM|Duel/i.test(mission?.type || '') || names.length <= 1 || (names.length > 4 && !anyTeamEvent);
   const parts = dm ? [] : score(rounds ? 'Round' : 'Capture').map(([t, n]) => teamTag(names[t]) + ':' + n);
-  // K and D are the recorder's own, whatever the bar shows
-  const own = kind => (item.marks || []).filter(m => m.pov && m.kind === kind && m.ms <= ms).length;
+  // K and D are the followed player's own, whatever the bar shows
+  barEvents(item);
+  const own = kind => item._bar.own.filter(m => m.kind === kind && m.ms <= ms).length;
   parts.push('K:' + own('Kill'), 'D:' + own('Death'));
   return parts.join(' ');
 }
@@ -486,6 +514,10 @@ el('focusPlayer').onchange = () => {
     setCamMode('first');
   } else {
     renderCurrentView();
+  }
+  if (demo) { // the bar and K/D follow the Focus player
+    drawTimelineTicks(demo); el('barCounts').value = el('fsCounts').value = barCounts(demo, position * 1000);
+    if (el('kind').value === 'Highlights') events();
   }
   if (val.startsWith('name:') && demo && !isRoute2D()) {
     const want = val.slice(5);

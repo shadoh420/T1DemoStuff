@@ -1,7 +1,8 @@
 using ArenaPrototype.MapCompatibility.Tribes.Wire;
 using System.Text.RegularExpressions;
 
-record Mark(uint Ms, string Kind, string Text, int MsgType = -1, int Team = -1, bool Pov = false);
+// Who: the players in a kill, death or midair; the one who killed, died or shot comes first.
+record Mark(uint Ms, string Kind, string Text, int MsgType = -1, int Team = -1, bool Pov = false, string[] Who = null);
 record Point(uint Ms, float X, float Y, float Z, int Ghost);
 record ScenePlayer(int Id, string Name, int Team, string Skin);
 record SceneStatic(int Ghost, string Kind, string Name, string Shape, int Team, float X, float Y, float Z, float RotX, float RotY, float RotZ, uint StartMs, uint EndMs);
@@ -249,7 +250,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                 string rest = m.Text.Replace(victim, "\u0001", StringComparison.Ordinal);
                 string killer = names.FirstOrDefault(n => rest.Contains(n, StringComparison.Ordinal));
                 if (killer == null) continue;
-                marks.Add(new(m.Ms, "Kill", text, -1, FindPlayerTeamByName(killer), IsPovName(killer)));
+                marks.Add(new(m.Ms, "Kill", text, -1, FindPlayerTeamByName(killer), IsPovName(killer), [killer, victim]));
                 info.OnOtherKill(m.Ms, killer, victim);
                 if (death.Pov) marks[di] = death with { Text = text };
                 return;
@@ -645,7 +646,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                 var death = info.OnMessage(time, rawText, msgType);
                 if (death is { Kind: "Kill" or "TeamKill" })
                 {
-                    var km = new Mark(time, death.Kind, rawText, -1, FindPlayerTeamByName(death.Killer), IsPovName(death.Killer));
+                    var km = new Mark(time, death.Kind, rawText, -1, FindPlayerTeamByName(death.Killer), IsPovName(death.Killer), [death.Killer, death.Victim]);
                     // A stats mod's KillTrak for the same kill came first: this message replaces its mark.
                     int ki = marks.Count;
                     if (killMarks.TryGetValue(death.Victim ?? "", out var prevK) && !prevK.Stock && time - prevK.Ms <= 600) marks[ki = prevK.Index] = km;
@@ -696,7 +697,15 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
             }
             if (kind == "Chat") text = PlayerName(srcParts[0]) + ": " + text;
             if (kind != "Chat" && Regex.IsMatch(text, @"\bmid[ -]?air\b", RegexOptions.IgnoreCase))
-                kind = "Midair";
+            {
+                // A mod's midair message ("X lands [ 23 meter ] mid-air on Y!"): its players, in the order it names them.
+                // ponytail: whole-name match, so a player named like a common word ("if") can be picked up by mistake.
+                var who = stream.Players.Values.Select(p => p.Name?.Trim()).Where(n => !string.IsNullOrEmpty(n)).Distinct()
+                    .Select(n => (n, at: Regex.Match(text, $@"(?<!\w){Regex.Escape(n)}(?!\w)")))
+                    .Where(x => x.at.Success).OrderBy(x => x.at.Index).ThenByDescending(x => x.n.Length).Select(x => x.n).ToArray();
+                marks.Add(new(time, "Midair", text, msgType, -1, who.Any(IsPovName), who));
+                return;
+            }
             marks.Add(new(time, kind, text, msgType));
         };
         stream.SoundReceived += s => {
@@ -741,8 +750,8 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                     marks.Add(new(time, "Notice", call[1])); info.OnNotice(time, call[0].ToLowerInvariant(), call[1]);
                     RoundWin(Regex.Replace(call[1], "<[^>]*>", "").Trim());
                     break;
-                case "midairdisc" when call.Length >= 3: marks.Add(new(time, "Midair", $"Disc: {from} → {to}", -1, -1, IsPovName(from) || IsPovName(to))); break;
-                case "midairnade" when call.Length >= 3: marks.Add(new(time, "Midair", $"Grenade: {from} → {to}", -1, -1, IsPovName(from) || IsPovName(to))); break;
+                case "midairdisc" when call.Length >= 3: marks.Add(new(time, "Midair", $"Disc: {from} → {to}", -1, -1, IsPovName(from) || IsPovName(to), [from, to])); break;
+                case "midairnade" when call.Length >= 3: marks.Add(new(time, "Midair", $"Grenade: {from} → {to}", -1, -1, IsPovName(from) || IsPovName(to), [from, to])); break;
                 case "flagcaptured" when call.Length >= 3:
                     if ((long)time - lastCapMs > 600)
                     {
@@ -762,7 +771,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
             string name = PlayerName(victim);
             if (recentDeaths.TryGetValue(name, out uint prevMs) && time - prevMs < 600) return;
             recentDeaths[name] = time;
-            if (killer == "0" || killer == victim) marks.Add(new(time, "Death", $"{name} died ({weapon})", -1, -1, IsPovName(name)));
+            if (killer == "0" || killer == victim) marks.Add(new(time, "Death", $"{name} died ({weapon})", -1, -1, IsPovName(name), [name]));
             else
             {
                 string kName = PlayerName(killer);
@@ -770,9 +779,9 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                 if (!(killMarks.TryGetValue(name, out var prevK) && prevK.Stock && time - prevK.Ms <= 600))
                 {
                     killMarks[name] = (time, marks.Count, false);
-                    marks.Add(new(time, "Kill", $"{kName} → {name} ({weapon})", -1, -1, IsPovName(kName)));
+                    marks.Add(new(time, "Kill", $"{kName} → {name} ({weapon})", -1, -1, IsPovName(kName), [kName, name]));
                 }
-                if (IsPovName(name)) marks.Add(new(time, "Death", $"{name} killed by {kName} ({weapon})", -1, -1, true));
+                if (IsPovName(name)) marks.Add(new(time, "Death", $"{name} killed by {kName} ({weapon})", -1, -1, true, [name, kName]));
             }
         }
 
@@ -919,7 +928,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
                         {
                             recentDeaths[name] = time;
                             deathMarks.Add((marks.Count, name));
-                            marks.Add(new(time, "Death", name + " died", -1, -1, IsPovName(name)));
+                            marks.Add(new(time, "Death", name + " died", -1, -1, IsPovName(name), [name]));
                         }
                     }
                     lives[g.Index] = (g, g.Player.Dead);
