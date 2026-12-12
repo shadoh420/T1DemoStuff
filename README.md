@@ -1,6 +1,6 @@
 # T1 Demo Studio
 
-T1 Demo Studio is a local browser tool for Starsiege: Tribes client recordings (Tribes 1.11 / Format 1.0, Tribes 1.40 / Format 1.1, and Tribes 1.41 / Format 1.2). Use it to watch demos in an interactive 3D WebGL viewer with camera switching (1st person, 3rd person, free cam, overview, and 2D route) and spatialized Tribes audio, find events across recordings, and export MP4 or MKV video clips directly from the studio or from a native Tribes capture.
+T1 Demo Studio is a local browser tool for Starsiege: Tribes client recordings. A recording's format is the netcode version the server reported: Format 1.0 from servers before 1.40 (such as 1.11), Format 1.1 from 1.40/1.41 servers, and Format 1.2 from servers running the [Tribes XT](https://github.com/AltimorTASDK/TribesXT) plugin (including a listen server hosted with XT loaded). Use it to watch demos in an interactive 3D WebGL viewer with camera switching (1st person, 3rd person, free cam, overview, and 2D route) and spatialized Tribes audio, find events across recordings, and export MP4 or MKV video clips directly from the studio or from a native Tribes capture.
 
 ## Requirements
 
@@ -73,11 +73,11 @@ Writes JSON containing metadata, events, route points, and the decoded 3D scene 
 
 ## Online deployment (GitHub Pages)
 
-T1 Demo Studio can also run purely in the browser as a static site (via `.NET 9` WebAssembly in `Wasm/T1DemoStudio.Wasm.csproj`), supporting all 1.11, 1.40, and 1.41 `.rec` files with zero server backend.
+T1 Demo Studio can also run purely in the browser as a static site (via `.NET 9` WebAssembly in `Wasm/T1DemoStudio.Wasm.csproj`), supporting Format 1.0, 1.1, and 1.2 `.rec` files with zero server backend.
 
 1. In GitHub repository settings, open **Settings -> Pages** and set **Source** to **GitHub Actions**.
 2. Push to `main` (or run the **Deploy T1 Demo Studio to GitHub Pages** workflow). The workflow builds `Wasm/T1DemoStudio.Wasm.csproj`, combines `_framework/` with `wwwroot/`, and deploys to GitHub Pages.
-3. Optional — bundle a stock Tribes 1 asset pack so visitors get 3D terrain, buildings, models, HUD, and sound automatically on demand (only one format — `.zip` or `.vol`, plus `.ted` — is needed for all 1.11/1.40/1.41 demos):
+3. Optional — bundle a stock Tribes 1 asset pack so visitors get 3D terrain, buildings, models, HUD, and sound automatically on demand (only one format — `.zip` or `.vol`, plus `.ted` — is needed for every recording format):
 
 ```powershell
 python scripts/pack_stock_assets.py --tribes "C:\realstocktribe" --out stock-t1-base.zip

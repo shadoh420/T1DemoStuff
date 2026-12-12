@@ -1135,7 +1135,7 @@ async function openLaunchFiles() {
   if (StudioBackend.isWeb) {
     document.body.classList.add('web-mode');
     await refreshAssetStatus();
-    say('Drop a Tribes .rec file (1.11, 1.40, or 1.41) to inspect, play in 3D, and export MP4/MKV clips — everything runs locally in your browser.');
+    say('Drop a Tribes .rec file (1.11, 1.40/1.41 or Tribes XT server) to inspect, play in 3D, and export MP4/MKV clips — everything runs locally in your browser.');
     return;
   }
   await refreshAssetStatus();

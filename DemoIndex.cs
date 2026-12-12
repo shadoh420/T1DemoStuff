@@ -186,7 +186,16 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
         }
         // The recording client's own slot (the file header's manager id, OpenTribes Demo.ClientId).
         int povId = (int)rec.ManagerId;
-        var info = new DemoInfoBuilder(stream, povId, $"{rec.VersionMajor}.{rec.VersionMinor}" + (rec.VersionMinor > 0 ? " (recorded by a 1.40 or later client)" : " (recorded by a 1.11 or earlier client)"));
+        // The header holds the netcode version the server reported when the recorder connected, not the client's version.
+        string netcode = (rec.VersionMajor, rec.VersionMinor) switch
+        {
+            (1, 0) => "server before 1.40, such as 1.11",
+            (1, 1) => "1.40/1.41 server",
+            (1, 2) => "server running Tribes XT",
+            (1, 50) => "1.50 Modern Client",
+            _ => "unknown netcode",
+        };
+        var info = new DemoInfoBuilder(stream, povId, $"{rec.VersionMajor}.{rec.VersionMinor} ({netcode})");
         void RecordTeamScore(int teamId, int score, bool fromServer = false)
         {
             if (teamId < 0 || teamId > 7) return;
@@ -793,7 +802,7 @@ record DemoIndex(uint Duration, string Version, int Packets, int Decoded, string
 
         // The recorder saw its own view ahead of the server: the client adds the recorded moves the server has not
         // acknowledged yet (rot.z += turnRot; viewPitch += pitch, clamped to ±88°). The server's acknowledged yaw is
-        // the moves' running sum (measured to 1e-6 rad on 1.11, 1.40 and 1.41 recordings), so without them the
+        // the moves' running sum (measured to 1e-6 rad on Format 1.0, 1.1 and 1.2 recordings), so without them the
         // camera turns one round trip late. Each move covers the 32 ms tick from its time and turns across it.
         // The acknowledgement counts moves from 1 in Format 1.0/1.1 and from 0 in Format 1.2 (measured).
         int moveSeqBase = rec.VersionMinor >= 2 ? 0 : 1;
